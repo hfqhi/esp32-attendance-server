@@ -44,10 +44,10 @@ const int   DAYLIGHT_OFF  = 0;
 #define FLASH_LED_PIN      4
 #define ONBOARD_LED_PIN   33
 
-// Conflict-Free Peripheral Pins (MB102 + I2C LCD + MM-FMD Buzzer)
-#define LCD_SDA_PIN          13
-#define LCD_SCL_PIN           3
-#define BUZZER_PIN            1   // GPIO 1 (U0T)
+// Conflict-Free Peripheral Pins (MB102 + Level Shifter + I2C LCD + MM-FMD Buzzer)
+#define LCD_SDA_PIN          13   // LV1 -> HV1 (LCD SDA)
+#define LCD_SCL_PIN           3   // LV2 -> HV2 (LCD SCL)
+#define BUZZER_PIN            1   // GPIO 1 (U0T) -> MM-FMD I/O
 #define BUZZER_ACTIVE_LEVEL  LOW  // MM-FMD Low-Level Trigger: LOW = Beep
 #define BUZZER_IDLE_LEVEL    HIGH // MM-FMD Low-Level Trigger: HIGH = Silent
 
@@ -101,7 +101,7 @@ size_t prevFrameLen = 0;
 RTC_DATA_ATTR uint32_t bufferCounter = 1;
 
 // ==========================================
-// 3. PIN-LOCKED DIRECT PCF8574 16x2 LCD DRIVER
+// 3. PIN-LOCKED DIRECT PCF8574 16x2 LCD DRIVER (50 kHz)
 // ==========================================
 void pcfWriteExpander(uint8_t data) {
   if (lcdI2CAddr == 0) return;
@@ -112,13 +112,14 @@ void pcfWriteExpander(uint8_t data) {
 
 void pcfPulseEnable(uint8_t data) {
   pcfWriteExpander(data | PCF_EN);
-  delayMicroseconds(2);
+  delayMicroseconds(3);
   pcfWriteExpander(data & ~PCF_EN);
   delayMicroseconds(50);
 }
 
 void pcfWrite4Bits(uint8_t nibbleWithCtrl) {
   pcfWriteExpander(nibbleWithCtrl);
+  delayMicroseconds(1);
   pcfPulseEnable(nibbleWithCtrl);
 }
 
@@ -144,26 +145,28 @@ void lcdSetCursor(uint8_t col, uint8_t row) {
 
 void lcdBeginHardware(uint8_t addr) {
   lcdI2CAddr = addr;
-  delay(50);
+  delay(100);
   pcfWriteExpander(0x00);
-  delay(20);
+  delay(30);
 
   // HD44780 4-bit initialization handshake
-  pcfWrite4Bits(0x30);
-  delay(5);
-  pcfWrite4Bits(0x30);
-  delayMicroseconds(200);
-  pcfWrite4Bits(0x30);
-  delayMicroseconds(200);
-  pcfWrite4Bits(0x20);
-  delayMicroseconds(200);
+  for (int pass = 0; pass < 2; pass++) {
+    pcfWrite4Bits(0x30);
+    delay(5);
+    pcfWrite4Bits(0x30);
+    delayMicroseconds(200);
+    pcfWrite4Bits(0x30);
+    delayMicroseconds(200);
+    pcfWrite4Bits(0x20);
+    delayMicroseconds(200);
 
-  lcdCommand(0x28); // 4-bit bus, 2 lines, 5x8 font
-  lcdCommand(0x08); // Display OFF
-  lcdCommand(0x01); // Clear display
-  delay(3);
-  lcdCommand(0x06); // Entry mode: increment cursor, no shift
-  lcdCommand(0x0C); // Display ON, cursor OFF, blink OFF
+    lcdCommand(0x28); // 4-bit bus, 2 lines, 5x8 font
+    lcdCommand(0x08); // Display OFF
+    lcdCommand(0x01); // Clear display
+    delay(3);
+    lcdCommand(0x06); // Entry mode: increment cursor, no shift
+    lcdCommand(0x0C); // Display ON, cursor OFF, blink OFF
+  }
 }
 
 String fitLcd16(const String& text) {
@@ -201,7 +204,7 @@ uint8_t scanI2CBusOnPins(int sdaPin, int sclPin) {
   Wire.end();
   delay(10);
   Wire.begin(sdaPin, sclPin);
-  Wire.setClock(50000);
+  Wire.setClock(50000); // 50 kHz across 4-channel bi-directional logic level shifter
   delay(20);
 
   for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
@@ -216,15 +219,22 @@ uint8_t scanI2CBusOnPins(int sdaPin, int sclPin) {
 bool initI2CLcd() {
   int usedSda = LCD_SDA_PIN;
   int usedScl = LCD_SCL_PIN;
-  uint8_t detectedAddr = scanI2CBusOnPins(LCD_SDA_PIN, LCD_SCL_PIN);
+  uint8_t detectedAddr = 0;
 
-  // Automatic fallback if SDA/SCL wires were swapped
-  if (detectedAddr == 0) {
+  for (int attempt = 0; attempt < 5 && detectedAddr == 0; attempt++) {
+    detectedAddr = scanI2CBusOnPins(LCD_SDA_PIN, LCD_SCL_PIN);
+    if (detectedAddr != 0) {
+      usedSda = LCD_SDA_PIN;
+      usedScl = LCD_SCL_PIN;
+      break;
+    }
     detectedAddr = scanI2CBusOnPins(LCD_SCL_PIN, LCD_SDA_PIN);
     if (detectedAddr != 0) {
       usedSda = LCD_SCL_PIN;
       usedScl = LCD_SDA_PIN;
+      break;
     }
+    delay(60);
   }
 
   if (detectedAddr == 0) {
@@ -235,7 +245,7 @@ bool initI2CLcd() {
   lcdBeginHardware(detectedAddr);
   lcdAvailable = true;
   writeLcdLines("ES-SEE v2 Node", "Connecting...");
-  Serial.printf("[LCD] Initialized 16x2 at 0x%02X (SDA=%d, SCL=%d)\n", detectedAddr, usedSda, usedScl);
+  Serial.printf("[LCD] Initialized 16x2 at 0x%02X (SDA=%d, SCL=%d, 50kHz)\n", detectedAddr, usedSda, usedScl);
   return true;
 }
 
@@ -364,7 +374,7 @@ void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2
     const char* ampm = (tinfo.tm_hour >= 12) ? "PM" : "AM";
     snprintf(time12, sizeof(time12), "%d:%02d%s", hr, tinfo.tm_min, ampm);
 
-    // 16-char fit: "Sat Nov21 2:27PM"
+    // 16-char fit: "Fri Nov27 11:45PM"
     lcdLine2Out = String(dayShort) + " " + String(monShort) + String(dayNum) + " " + String(time12);
     dateIsoOut = String(dIso);
     timeFileOut = String(tFile);
@@ -838,7 +848,7 @@ void setup() {
   // TX-only on GPIO 1 (RX = -1) so UART0 never hijacks GPIO 3 (I2C SCL)
   Serial.begin(115200, SERIAL_8N1, -1, 1);
   delay(200);
-  Serial.println("\n=== CPE-3B ESP32-CAM v2 (MB102 + Direct I2C LCD + MM-FMD Buzzer) ===");
+  Serial.println("\n=== CPE-3B ESP32-CAM v2 (MB102 + Level Shifter + 50kHz LCD + MM-FMD Buzzer) ===");
 
   pinMode(ONBOARD_LED_PIN, OUTPUT);
   digitalWrite(ONBOARD_LED_PIN, HIGH);
@@ -846,7 +856,7 @@ void setup() {
   // Initialize camera first so DMA/PSRAM gets clean, unfragmented heap
   bool camOk = initCamera();
 
-  // Probe & initialize PCF8574 16x2 LCD directly on locked pins (13, 3)
+  // Probe & initialize PCF8574 16x2 LCD at 50 kHz across the level shifter
   initI2CLcd();
 
   if (!camOk) {
@@ -889,11 +899,18 @@ void setup() {
 
   // Probe MM-FMD Low-Level Buzzer on GPIO 1 (U0T) last and hand U0T over from UART
   initBuzzer();
-  if (serverReachable) {
-    triggerBuzzerPattern(1, 100, 0);
+
+  // Synchronized audio-visual startup confirmation
+  if (WiFi.status() == WL_CONNECTED) {
+    String readyTop = serverReachable ? "ES-SEE v2 Ready" : "Server Offline";
+    showLcdScanAlert(readyTop, WiFi.localIP().toString(), 2500);
+    if (serverReachable) {
+      triggerBuzzerPattern(1, 110, 0);
+    }
+  } else {
+    refreshIdleLcdDisplay();
   }
 
-  refreshIdleLcdDisplay();
   keepFlashGroundedOff();
 }
 
