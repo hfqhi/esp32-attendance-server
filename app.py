@@ -48,6 +48,7 @@ latest_scan_telemetry = {
     "student_name": "",
     "subject_code": "",
     "attendance_status": "",
+    "prompt": "",
     "timestamp": 0.0,
 }
 
@@ -59,6 +60,7 @@ _last_alert_telemetry = {
 
 def publish_scan_telemetry(status, student_name="", subject_code="", attendance_status="", throttle_sec=0.0):
     now = time.time()
+    latest_scan_telemetry["prompt"] = ""
     if throttle_sec > 0:
         key = f"{status}:{student_name}:{subject_code}"
         if _last_alert_telemetry["key"] == key and (now - _last_alert_telemetry["timestamp"]) < throttle_sec:
@@ -141,6 +143,10 @@ def serve_proof_image(filename):
 @app.route("/api/reset_scanner", methods=["POST"])
 def reset_scanner():
     reset_scanner_cache()
+    latest_scan_telemetry["prompt"] = ""
+    latest_scan_telemetry["timestamp"] = time.time()
+    _last_alert_telemetry["key"] = ""
+    _last_alert_telemetry["timestamp"] = 0.0
     return jsonify({"success": True})
 
 
@@ -791,8 +797,11 @@ def verify_frame():
     pending_response, verified_student, raw_frame = verify_instant_presence(raw_image, source=camera_source)
     if pending_response:
         p_status = pending_response.get("status", "")
-        if p_status == "NO_FACE" and pending_response.get("alignment_hint"):
-            latest_scan_telemetry["alignment_hint"] = pending_response["alignment_hint"]
+        if p_status == "NO_FACE":
+            # Only publish prompt when a face is actually detected (alignment_hint non-empty)
+            hint = pending_response.get("alignment_hint", "")
+            latest_scan_telemetry["prompt"] = hint
+            latest_scan_telemetry["timestamp"] = time.time()
         elif p_status in ("UNKNOWN", "SPOOF"):
             publish_scan_telemetry(
                 p_status,
@@ -804,6 +813,9 @@ def verify_frame():
             pending_response["scan_seq"] = latest_scan_telemetry["seq"]
         status_code = 400 if p_status == "ERROR" else 200
         return jsonify(pending_response), status_code
+
+    latest_scan_telemetry["prompt"] = "Hold Still..."
+    latest_scan_telemetry["timestamp"] = time.time()
 
     subject_code, subject, att_status = get_active_schedule()
     if not subject:
