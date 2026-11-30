@@ -11,6 +11,9 @@ let calYear = new Date().getFullYear();
 let calMonth = new Date().getMonth();
 let selectedCalendarDate = "";
 
+let activeProofGallery = [];
+let activeProofGalleryIndex = 0;
+
 const DAYS_LIST = [
   "Monday",
   "Tuesday",
@@ -76,27 +79,93 @@ const DAY_ACCENTS = {
 };
 
 document.addEventListener("keydown", (e) => {
+  const modal = document.getElementById("proofModal");
+  if (!modal || modal.classList.contains("hidden")) return;
+
   if (e.key === "Escape") {
     closeProofModal();
+  } else if (e.key === "ArrowLeft" && activeProofGallery.length > 1) {
+    stepProofGallery(-1);
+  } else if (e.key === "ArrowRight" && activeProofGallery.length > 1) {
+    stepProofGallery(1);
   }
 });
 
+function renderCurrentProofGalleryItem() {
+  if (activeProofGallery.length === 0) return;
+  const item = activeProofGallery[activeProofGalleryIndex];
+  const total = activeProofGallery.length;
+  const counterSuffix =
+    total > 1 ? ` (${activeProofGalleryIndex + 1}/${total})` : "";
+
+  document.getElementById("proofModalImg").src = item.url;
+  document.getElementById("proofModalTitle").textContent =
+    `${item.title}${counterSuffix}`;
+  document.getElementById("proofModalMeta").textContent = item.meta;
+
+  const prevBtn = document.getElementById("proofModalPrevBtn");
+  const nextBtn = document.getElementById("proofModalNextBtn");
+  if (prevBtn && nextBtn) {
+    prevBtn.classList.toggle("hidden", total <= 1);
+    nextBtn.classList.toggle("hidden", total <= 1);
+  }
+}
+
+function stepProofGallery(delta) {
+  const total = activeProofGallery.length;
+  if (total <= 1) return;
+  activeProofGalleryIndex = (activeProofGalleryIndex + delta + total) % total;
+  renderCurrentProofGalleryItem();
+}
+
 function openImagePreview(imageUrl, title, meta) {
   if (!imageUrl) return;
-  document.getElementById("proofModalImg").src = imageUrl;
-  document.getElementById("proofModalTitle").textContent = title;
-  document.getElementById("proofModalMeta").textContent = meta;
+  activeProofGallery = [{ url: imageUrl, title, meta }];
+  activeProofGalleryIndex = 0;
+  renderCurrentProofGalleryItem();
   document.getElementById("proofModal").classList.remove("hidden");
 }
 
 function openProofModal(relPath, title, meta) {
   if (!relPath) return;
-  openImagePreview(`/proofs/${relPath}`, title, meta);
+  const cleanRel = String(relPath).replace(/\\/g, "/").replace(/^\/+/, "");
+  openImagePreview(`/proofs/${cleanRel}`, title, meta);
+}
+
+function openDayProofGallery(dateKey) {
+  const stuFilter = document.getElementById("filterStudent").value;
+  const subFilter = document.getElementById("filterSubject").value;
+
+  const proofLogs = cachedLogs.filter((l) => {
+    if (l.date_str !== dateKey) return false;
+    if (stuFilter && l.student_id !== stuFilter) return false;
+    if (subFilter && l.subject !== subFilter) return false;
+    return Boolean((l.proof_image || "").trim());
+  });
+
+  if (proofLogs.length === 0) return;
+
+  activeProofGallery = proofLogs.map((l) => {
+    const cleanRel = String(l.proof_image)
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "");
+    return {
+      url: `/proofs/${cleanRel}`,
+      title: l.full_name,
+      meta: `${l.subject_code || l.subject} • ${l.status} • ${l.date_str} ${l.time_str}`,
+    };
+  });
+  activeProofGalleryIndex = 0;
+  renderCurrentProofGalleryItem();
+  document.getElementById("proofModal").classList.remove("hidden");
+  inspectCalendarDate(dateKey);
 }
 
 function closeProofModal() {
   document.getElementById("proofModal").classList.add("hidden");
   document.getElementById("proofModalImg").src = "";
+  activeProofGallery = [];
+  activeProofGalleryIndex = 0;
 }
 
 function getTodayDateString() {
@@ -164,6 +233,29 @@ function switchTab(tab) {
   loadDashboardData();
 }
 
+function getUniqueSubjectCatalog() {
+  const map = new Map();
+  cachedSchedules.forEach((s) => {
+    if (!map.has(s.subject)) {
+      map.set(s.subject, {
+        subject: s.subject,
+        subject_code: s.subject_code || "",
+        label: s.subject_code ? `${s.subject_code} • ${s.subject}` : s.subject,
+      });
+    }
+  });
+  cachedLogs.forEach((l) => {
+    if (l.subject && !map.has(l.subject)) {
+      map.set(l.subject, {
+        subject: l.subject,
+        subject_code: l.subject_code || "",
+        label: l.subject_code ? `${l.subject_code} • ${l.subject}` : l.subject,
+      });
+    }
+  });
+  return map;
+}
+
 // --- RECENT SCANS ---
 function onRecentScansScopeChange() {
   const scope = document.getElementById("recentScansScope").value;
@@ -179,20 +271,24 @@ function onRecentScansScopeChange() {
 
 function renderRecentScans() {
   const scopeEl = document.getElementById("recentScansScope");
+  const subjEl = document.getElementById("recentScansSubject");
   const dateInput = document.getElementById("recentScansDate");
   const countBadge = document.getElementById("recentScansCountBadge");
   const recentFeed = document.getElementById("recentFeed");
   if (!scopeEl || !recentFeed) return;
 
   const scope = scopeEl.value;
+  const selectedSubj = subjEl ? subjEl.value : "";
   let targetDate = "";
   if (scope === "today") targetDate = getTodayDateString();
   else if (scope === "yesterday") targetDate = getYesterdayDateString();
   else if (scope === "custom") targetDate = dateInput.value;
 
-  const filtered = targetDate
-    ? cachedLogs.filter((l) => l.date_str === targetDate)
-    : cachedLogs;
+  const filtered = cachedLogs.filter((l) => {
+    if (targetDate && l.date_str !== targetDate) return false;
+    if (selectedSubj && l.subject !== selectedSubj) return false;
+    return true;
+  });
 
   countBadge.textContent = filtered.length;
 
@@ -207,8 +303,9 @@ function renderRecentScans() {
           scope === "all"
             ? `<span class="text-slate-500">${l.date_str} • </span>`
             : "";
-        const proofBtn = l.proof_image
-          ? `<button type="button" onclick="openProofModal('${l.proof_image}', '${l.full_name.replace(/'/g, "\\'")}', '${l.subject_code || l.subject} • ${l.date_str} ${l.time_str}')" title="View Capture Proof" class="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition">${ICONS.photo}</button>`
+        const cleanProof = (l.proof_image || "").replace(/\\/g, "/");
+        const proofBtn = cleanProof
+          ? `<button type="button" onclick="openProofModal('${cleanProof}', '${l.full_name.replace(/'/g, "\\'")}', '${l.subject_code || l.subject} • ${l.date_str} ${l.time_str}')" title="View Capture Proof" class="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition">${ICONS.photo}</button>`
           : "";
 
         return `
@@ -249,6 +346,91 @@ function updateActiveClassHeader(label) {
   }
 }
 
+function syncLogStudentDropdown(preserveSelection = true) {
+  const filterSubSel = document.getElementById("filterSubject");
+  const filterStuSel = document.getElementById("filterStudent");
+  if (!filterSubSel || !filterStuSel) return;
+
+  const selectedSubj = filterSubSel.value;
+  const prevStu = preserveSelection ? filterStuSel.value : "";
+
+  const eligibleStudents = selectedSubj
+    ? cachedStudents.filter((st) =>
+        (st.subjects || []).some((sub) => sub.subject === selectedSubj),
+      )
+    : cachedStudents;
+
+  filterStuSel.innerHTML = `<option value="">${selectedSubj ? "All Enrolled in Subject" : "All Students"}</option>`;
+  eligibleStudents.forEach((st) => {
+    filterStuSel.innerHTML += `<option value="${st.student_id}">${st.full_name}</option>`;
+  });
+
+  filterStuSel.value = eligibleStudents.some((s) => s.student_id === prevStu)
+    ? prevStu
+    : "";
+}
+
+function renderEnrollSubjectsChecklist(selectedSubjects = []) {
+  const container = document.getElementById("enrollSubjectsList");
+  if (!container) return;
+
+  const selectedSet = new Set(
+    (selectedSubjects || []).map((s) =>
+      typeof s === "string" ? s : s.subject,
+    ),
+  );
+
+  const uniqueSchedSubjects = [];
+  const seen = new Set();
+  cachedSchedules.forEach((s) => {
+    if (!seen.has(s.subject)) {
+      seen.add(s.subject);
+      uniqueSchedSubjects.push({
+        subject: s.subject,
+        subject_code: s.subject_code || "",
+      });
+    }
+  });
+
+  if (uniqueSchedSubjects.length === 0) {
+    container.innerHTML = `<p class="text-[11px] text-slate-500 py-1">Add class schedules first to assign subjects.</p>`;
+    return;
+  }
+
+  container.innerHTML = uniqueSchedSubjects
+    .map((item) => {
+      const checked = selectedSet.has(item.subject) ? "checked" : "";
+      const codePrefix = item.subject_code
+        ? `<span class="font-mono text-indigo-300 font-semibold">${item.subject_code}</span> • `
+        : "";
+      return `
+        <label class="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800/70 cursor-pointer text-slate-200">
+          <input type="checkbox" value="${item.subject.replace(/"/g, "&quot;")}" data-code="${(item.subject_code || "").replace(/"/g, "&quot;")}" ${checked} class="enroll-subject-cb rounded border-slate-600 bg-slate-800 text-sky-500 focus:ring-sky-500/40" />
+          <span class="truncate">${codePrefix}${item.subject}</span>
+        </label>
+      `;
+    })
+    .join("");
+}
+
+function toggleAllEnrollSubjects() {
+  const boxes = Array.from(document.querySelectorAll(".enroll-subject-cb"));
+  if (boxes.length === 0) return;
+  const allChecked = boxes.every((cb) => cb.checked);
+  boxes.forEach((cb) => {
+    cb.checked = !allChecked;
+  });
+}
+
+function getSelectedEnrollSubjects() {
+  return Array.from(
+    document.querySelectorAll(".enroll-subject-cb:checked"),
+  ).map((cb) => ({
+    subject: cb.value,
+    subject_code: cb.dataset.code || "",
+  }));
+}
+
 async function loadDashboardData() {
   const res = await fetch("/api/dashboard_data");
   const data = await res.json();
@@ -262,58 +444,55 @@ async function loadDashboardData() {
   });
 
   updateActiveClassHeader(data.active_subject);
-  const enrolledCountEl = document.getElementById("enrolledCountBadge");
-  if (enrolledCountEl) {
-    enrolledCountEl.textContent = `${cachedStudents.length} Student${cachedStudents.length === 1 ? "" : "s"}`;
-  }
 
   if (typeof updateEsp32CameraStatus === "function") {
     updateEsp32CameraStatus(data.esp32);
   }
 
+  const uniqueSubjects = getUniqueSubjectCatalog();
+
+  // Populate Logs Subject Filter
   const filterSubSel = document.getElementById("filterSubject");
-  const filterStuSel = document.getElementById("filterStudent");
-
   const prevFilterSub = filterSubSel.value;
-  const prevFilterStu = filterStuSel.value;
-
   filterSubSel.innerHTML = `<option value="">All Subjects</option>`;
-  filterStuSel.innerHTML = `<option value="">All Students</option>`;
-
-  const uniqueSubjects = new Map();
-  cachedSchedules.forEach((s) => {
-    if (!uniqueSubjects.has(s.subject)) {
-      uniqueSubjects.set(
-        s.subject,
-        s.subject_code ? `${s.subject_code} • ${s.subject}` : s.subject,
-      );
-    }
+  uniqueSubjects.forEach((info, subjValue) => {
+    filterSubSel.innerHTML += `<option value="${subjValue}">${info.label}</option>`;
   });
-  cachedLogs.forEach((l) => {
-    if (l.subject && !uniqueSubjects.has(l.subject)) {
-      uniqueSubjects.set(
-        l.subject,
-        l.subject_code ? `${l.subject_code} • ${l.subject}` : l.subject,
-      );
-    }
-  });
-
-  uniqueSubjects.forEach((label, subjValue) => {
-    filterSubSel.innerHTML += `<option value="${subjValue}">${label}</option>`;
-  });
-
-  cachedStudents.forEach((st) => {
-    filterStuSel.innerHTML += `<option value="${st.student_id}">${st.full_name}</option>`;
-  });
-
   filterSubSel.value = uniqueSubjects.has(prevFilterSub) ? prevFilterSub : "";
-  filterStuSel.value = cachedStudents.some(
-    (s) => s.student_id === prevFilterStu,
-  )
-    ? prevFilterStu
-    : "";
 
-  if (prevFilterStu && !filterStuSel.value) {
+  // Populate Recent Scans Subject Filter
+  const recentSubSel = document.getElementById("recentScansSubject");
+  if (recentSubSel) {
+    const prevRecentSub = recentSubSel.value;
+    recentSubSel.innerHTML = `<option value="">All Subjects</option>`;
+    uniqueSubjects.forEach((info, subjValue) => {
+      recentSubSel.innerHTML += `<option value="${subjValue}">${info.label}</option>`;
+    });
+    recentSubSel.value = uniqueSubjects.has(prevRecentSub) ? prevRecentSub : "";
+  }
+
+  // Populate Enrolled Faces Subject Filter
+  const enrollSubFilter = document.getElementById("enrollSubjectFilter");
+  if (enrollSubFilter) {
+    const prevEnrollSub = enrollSubFilter.value;
+    enrollSubFilter.innerHTML = `<option value="">All Subjects</option>`;
+    uniqueSubjects.forEach((info, subjValue) => {
+      enrollSubFilter.innerHTML += `<option value="${subjValue}">${info.label}</option>`;
+    });
+    enrollSubFilter.value = uniqueSubjects.has(prevEnrollSub)
+      ? prevEnrollSub
+      : "";
+  }
+
+  // Preserve checked subjects in Enroll form across background refreshes
+  if (!editingStudentOriginalId) {
+    const currentlyChecked = getSelectedEnrollSubjects();
+    renderEnrollSubjectsChecklist(currentlyChecked);
+  }
+
+  const prevFilterStu = document.getElementById("filterStudent").value;
+  syncLogStudentDropdown(true);
+  if (prevFilterStu && !document.getElementById("filterStudent").value) {
     resetCalendarSelection();
   }
 
@@ -333,8 +512,22 @@ function getStudentInitials(name) {
 }
 
 function renderStudentsTable() {
+  const enrollSubFilter = document.getElementById("enrollSubjectFilter");
+  const selectedSubj = enrollSubFilter ? enrollSubFilter.value : "";
+
+  const visibleStudents = selectedSubj
+    ? cachedStudents.filter((s) =>
+        (s.subjects || []).some((sub) => sub.subject === selectedSubj),
+      )
+    : cachedStudents;
+
+  const enrolledCountEl = document.getElementById("enrolledCountBadge");
+  if (enrolledCountEl) {
+    enrolledCountEl.textContent = `${visibleStudents.length} Student${visibleStudents.length === 1 ? "" : "s"}`;
+  }
+
   document.getElementById("studentsTableBody").innerHTML =
-    cachedStudents
+    visibleStudents
       .map((s) => {
         const isEditing = editingStudentOriginalId === s.student_id;
         const rowBg = isEditing ? "bg-sky-500/10" : "hover:bg-slate-800/40";
@@ -352,12 +545,25 @@ function renderStudentsTable() {
            ${getStudentInitials(s.full_name)}
          </div>`;
 
+        const subjBadges =
+          (s.subjects || []).length > 0
+            ? (s.subjects || [])
+                .map(
+                  (sub) =>
+                    `<span class="inline-block px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">${sub.subject_code || sub.subject}</span>`,
+                )
+                .join(" ")
+            : `<span class="text-xs text-slate-500">None assigned</span>`;
+
         return `
       <tr class="${rowBg} transition">
         <td class="py-2.5 px-4 ${edgeAccent}">${avatarHtml}</td>
         <td class="py-3 px-4 font-mono text-xs text-sky-300">${s.student_id}</td>
-        <td class="py-3 px-4 font-medium text-slate-100">${s.full_name}</td>
-        <td class="py-3 px-4"><span class="px-2 py-0.5 rounded text-xs font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">${s.section}</span></td>
+        <td class="py-3 px-4">
+          <div class="font-medium text-slate-100">${s.full_name}</div>
+          <div class="text-[11px] text-slate-400">${s.section}</div>
+        </td>
+        <td class="py-3 px-4"><div class="flex flex-wrap gap-1">${subjBadges}</div></td>
         <td class="py-3 px-4 text-xs text-slate-400">${s.created_at}</td>
         <td class="py-3 px-4 text-right">
           <div class="inline-flex items-center justify-end gap-1">
@@ -376,7 +582,7 @@ function renderStudentsTable() {
     `;
       })
       .join("") ||
-    `<tr><td colspan="6" class="py-6 px-4 text-center text-xs text-slate-500">No enrolled students.</td></tr>`;
+    `<tr><td colspan="6" class="py-6 px-4 text-center text-xs text-slate-500">${selectedSubj ? "No students enrolled in this subject." : "No enrolled students."}</td></tr>`;
 }
 
 // --- DAY-GROUPED SCHEDULES ---
@@ -479,6 +685,12 @@ function resetCalendarSelection() {
   if (detailBox) {
     detailBox.textContent = "Click a date above to view attendance details.";
   }
+}
+
+function onLogSubjectFilterChange() {
+  syncLogStudentDropdown(true);
+  resetCalendarSelection();
+  refreshLogsDisplay();
 }
 
 function onFilterChange() {
@@ -599,8 +811,9 @@ function renderDayGroupedLogsTable(filteredLogs) {
           const codeBadge = l.subject_code
             ? `<span class="inline-block px-2 py-0.5 rounded font-mono text-xs font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 mr-2">${l.subject_code}</span>`
             : "";
-          const proofBtn = l.proof_image
-            ? `<button type="button" onclick="openProofModal('${l.proof_image}', '${l.full_name.replace(/'/g, "\\'")}', '${l.subject_code || l.subject} • ${l.date_str} ${l.time_str}')" title="View Capture Proof" class="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition">${ICONS.photo}</button>`
+          const cleanProof = (l.proof_image || "").replace(/\\/g, "/");
+          const proofBtn = cleanProof
+            ? `<button type="button" onclick="openProofModal('${cleanProof}', '${l.full_name.replace(/'/g, "\\'")}', '${l.subject_code || l.subject} • ${l.date_str} ${l.time_str}')" title="View Capture Proof" class="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition">${ICONS.photo}</button>`
             : "";
 
           return `
@@ -736,7 +949,12 @@ function renderAttendanceCalendar(filteredLogs) {
           const label = singleStudentSelected
             ? subjCode
             : `${item.full_name.split(" ")[0]} • ${subjCode}`;
-          return `<div class="px-1.5 py-0.5 rounded border text-[10px] font-medium truncate ${barStyle}">${label}</div>`;
+          const cleanProof = (item.proof_image || "").replace(/\\/g, "/");
+          const safeName = item.full_name.replace(/'/g, "\\'");
+          const proofIconBtn = cleanProof
+            ? `<button type="button" onclick="event.stopPropagation(); openProofModal('${cleanProof}', '${safeName}', '${subjCode} • ${item.date_str} ${item.time_str}')" title="View Capture Proof" aria-label="View Capture Proof" class="shrink-0 p-0.5 rounded hover:bg-black/30 text-current opacity-85 hover:opacity-100 transition"><svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"/></svg></button>`
+            : "";
+          return `<div class="px-1.5 py-0.5 rounded border text-[10px] font-medium flex items-center justify-between gap-1 ${barStyle}"><span class="truncate">${label}</span>${proofIconBtn}</div>`;
         })
         .join("");
 
@@ -751,10 +969,19 @@ function renderAttendanceCalendar(filteredLogs) {
           ? "bg-slate-950/40"
           : "bg-slate-900/40 opacity-45";
 
+      const proofLogsForDay = dayLogs.filter((item) =>
+        Boolean((item.proof_image || "").trim()),
+      );
+      const dayProofBtn =
+        proofLogsForDay.length > 0
+          ? `<button type="button" onclick="event.stopPropagation(); openDayProofGallery('${dateKey}')" title="View Captured Attendance Photo (${proofLogsForDay.length})" aria-label="View Captured Attendance Photo" class="p-1 rounded-md text-sky-300 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 transition">${ICONS.photo}</button>`
+          : "";
+
       html += `
         <div onclick="inspectCalendarDate('${dateKey}')" class="min-h-[96px] p-1.5 border-r last:border-r-0 border-slate-800/80 cursor-pointer transition hover:bg-slate-800/50 ${cellStateBg}">
           <div class="flex justify-between items-center mb-1">
             <span class="text-xs font-semibold ${isToday ? "px-1.5 py-0.5 rounded bg-sky-500 text-slate-950" : "text-slate-300"}">${cellDate.getDate()}</span>
+            ${dayProofBtn}
           </div>
           <div class="space-y-1">${barsHtml}${extraBadge}</div>
         </div>
@@ -791,8 +1018,13 @@ function inspectCalendarDate(dateKey) {
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
       ${filtered
-        .map(
-          (l) => `
+        .map((l) => {
+          const cleanProof = (l.proof_image || "").replace(/\\/g, "/");
+          const proofBtn = cleanProof
+            ? `<button type="button" onclick="openProofModal('${cleanProof}', '${l.full_name.replace(/'/g, "\\'")}', '${l.subject_code || l.subject} • ${l.date_str} ${l.time_str}')" title="View Capture Proof" aria-label="View Capture Proof" class="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition">${ICONS.photo}</button>`
+            : "";
+
+          return `
         <div class="px-3 py-2 rounded-lg bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-2">
           <div class="min-w-0 truncate">
             <span class="font-semibold text-slate-100">${l.full_name}</span>
@@ -801,13 +1033,14 @@ function inspectCalendarDate(dateKey) {
           <div class="flex items-center gap-1.5 shrink-0">
             <span class="px-2 py-0.5 rounded text-[10px] font-bold ${badgeClass(l.status)}">${l.status}</span>
             <span class="font-mono text-[11px] text-slate-400">${l.time_str}</span>
-            <button type="button" onclick="deleteSingleLog(${l.id})" title="Delete This Log" class="p-1 rounded text-slate-400 hover:text-rose-400 transition">
+            ${proofBtn}
+            <button type="button" onclick="deleteSingleLog(${l.id})" title="Delete This Log" aria-label="Delete This Log" class="p-1 rounded text-slate-400 hover:text-rose-400 transition">
               ${ICONS.trash}
             </button>
           </div>
         </div>
-      `,
-        )
+      `;
+        })
         .join("")}
     </div>
   `;
@@ -841,6 +1074,8 @@ function openStudentCalendar(studentId) {
   setTimeout(() => {
     document.getElementById("logDateScope").value = "all";
     document.getElementById("filterDate").classList.add("hidden");
+    document.getElementById("filterSubject").value = "";
+    syncLogStudentDropdown(false);
     document.getElementById("filterStudent").value = studentId;
     resetCalendarSelection();
     setLogViewMode("calendar");
@@ -884,6 +1119,7 @@ function toggleEditStudent(studentId) {
   document.getElementById("enrollId").value = student.student_id;
   document.getElementById("enrollName").value = student.full_name;
   document.getElementById("enrollSection").value = student.section;
+  renderEnrollSubjectsChecklist(student.subjects || []);
   document.getElementById("enrollFeedback").textContent =
     "Photo optional when updating details.";
   document.getElementById("enrollFeedback").className =
@@ -915,6 +1151,7 @@ function resetStudentForm() {
   document.getElementById("enrollSection").value = "CPE-3B";
   document.getElementById("enrollFileInput").value = "";
   document.getElementById("enrollFeedback").textContent = "";
+  renderEnrollSubjectsChecklist([]);
   renderStudentsTable();
 }
 
@@ -923,6 +1160,13 @@ async function submitStudentForm() {
   const enrollEspActive = !document
     .getElementById("enrollEspImg")
     .classList.contains("hidden");
+
+  const selectedSubjects = getSelectedEnrollSubjects();
+  if (selectedSubjects.length === 0) {
+    feedback.textContent = "Select at least one enrolled subject.";
+    feedback.className = "text-xs text-center font-medium text-amber-400";
+    return;
+  }
 
   let imageBase64 = uploadedEnrollBase64 || "";
   if (!imageBase64 && (enrollStream || enrollEspActive)) {
@@ -948,6 +1192,7 @@ async function submitStudentForm() {
       student_id: document.getElementById("enrollId").value,
       full_name: document.getElementById("enrollName").value,
       section: document.getElementById("enrollSection").value,
+      subjects: selectedSubjects,
       image: imageBase64,
       source: cameraSource,
     }),

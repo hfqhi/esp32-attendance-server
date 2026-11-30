@@ -35,6 +35,11 @@ const LCD_THEMES = {
     dot: "bg-teal-400",
     tag: "LOGGED",
   },
+  NOT_ENROLLED: {
+    box: "bg-orange-950/70 border-orange-500/70 text-orange-200",
+    dot: "bg-orange-400",
+    tag: "NOT ENROLLED",
+  },
   UNKNOWN: {
     box: "bg-rose-950/70 border-rose-500/70 text-rose-200",
     dot: "bg-rose-400",
@@ -64,7 +69,6 @@ function updateLcdBanner(statusKey, message) {
   const tagEl = document.getElementById("lcdStatusTag");
   if (!banner) return;
 
-  // Enforce standby caption whenever scanner is stopped
   if (!isScannerActive && statusKey !== "ERROR") {
     statusKey = "STANDBY";
     message = "Standby — Press Start Scanner";
@@ -430,7 +434,6 @@ function grabRenderedEspImageBase64(target) {
 async function captureCurrentFrameBase64(target) {
   const isEsp = selectedCameraId === "esp32";
   if (isEsp) {
-    // Capture the exact rendered MJPEG frame directly in zero-latency sync with the live video
     const directBase64 = grabRenderedEspImageBase64(target);
     if (directBase64) return directBase64;
 
@@ -488,7 +491,6 @@ async function captureAndVerifyFrame() {
     });
     const data = await res.json();
 
-    // Discard late response if the user stopped or restarted the scanner while request was in flight
     if (!isScannerActive || currentSession !== scannerSessionId) {
       updateLcdBanner("STANDBY", "Standby — Press Start Scanner");
       return;
