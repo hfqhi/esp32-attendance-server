@@ -791,7 +791,9 @@ def verify_frame():
     pending_response, verified_student, raw_frame = verify_instant_presence(raw_image, source=camera_source)
     if pending_response:
         p_status = pending_response.get("status", "")
-        if p_status in ("UNKNOWN", "SPOOF"):
+        if p_status == "NO_FACE" and pending_response.get("alignment_hint"):
+            latest_scan_telemetry["alignment_hint"] = pending_response["alignment_hint"]
+        elif p_status in ("UNKNOWN", "SPOOF"):
             publish_scan_telemetry(
                 p_status,
                 "Spoof Blocked" if p_status == "SPOOF" else "Unknown Face",

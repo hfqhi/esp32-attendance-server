@@ -496,7 +496,11 @@ async function captureAndVerifyFrame() {
       return;
     }
 
-    updateLcdBanner(data.status, data.message);
+    const bannerMsg =
+      data.status === "NO_FACE" && data.alignment_hint
+        ? `${data.message} • ${data.alignment_hint}`
+        : data.message;
+    updateLcdBanner(data.status, bannerMsg);
 
     if (data.status === "LOGGED") {
       loadDashboardData();
