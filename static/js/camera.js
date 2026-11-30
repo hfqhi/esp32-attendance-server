@@ -329,7 +329,7 @@ async function startKioskStream() {
     btn.className =
       "bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-4 py-1.5 rounded-lg shadow-sm transition";
     updateLcdBanner("NO_FACE", "ESP32-CAM Active — Center Face in Frame");
-    scanInterval = setInterval(captureAndVerifyFrame, 320);
+    scanInterval = setInterval(captureAndVerifyFrame, 360);
     return;
   }
 
@@ -498,7 +498,7 @@ async function captureAndVerifyFrame() {
 
     const bannerMsg =
       data.status === "NO_FACE" && data.alignment_hint
-        ? `${data.message} • ${data.alignment_hint}`
+        ? data.alignment_hint
         : data.message;
     updateLcdBanner(data.status, bannerMsg);
 
