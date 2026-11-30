@@ -11,6 +11,8 @@ let esp32Status = {
 };
 let isVerifyingFrame = false;
 let isScannerActive = false;
+let scannerSessionId = 0;
+let activeVerifyAbortController = null;
 
 const LCD_THEMES = {
   STANDBY: {
@@ -62,6 +64,12 @@ function updateLcdBanner(statusKey, message) {
   const tagEl = document.getElementById("lcdStatusTag");
   if (!banner) return;
 
+  // Enforce standby caption whenever scanner is stopped
+  if (!isScannerActive && statusKey !== "ERROR") {
+    statusKey = "STANDBY";
+    message = "Standby — Press Start Scanner";
+  }
+
   const theme = LCD_THEMES[statusKey] || LCD_THEMES.STANDBY;
   banner.className = `lcd-banner mt-4 px-4 py-3.5 rounded-xl border font-mono text-sm flex items-center justify-between gap-3 ${theme.box}`;
   dot.className = `lcd-dot ${theme.dot}`;
@@ -70,7 +78,9 @@ function updateLcdBanner(statusKey, message) {
 }
 
 function resetBackendScannerCache() {
-  fetch("/api/reset_scanner", { method: "POST" }).catch(() => {});
+  fetch("/api/reset_scanner", { method: "POST", keepalive: true }).catch(
+    () => {},
+  );
 }
 
 function updateEsp32CameraStatus(statusObj) {
@@ -215,6 +225,7 @@ function onCameraDeviceChange() {
   selectedCameraId = document.getElementById("cameraDeviceSelect").value;
   resetBackendScannerCache();
   if (
+    isScannerActive ||
     kioskStream ||
     !document.getElementById("kioskEspImg").classList.contains("hidden")
   ) {
@@ -294,6 +305,7 @@ async function startKioskStream() {
   const faceGuide = document.getElementById("faceGuide");
   const btn = document.getElementById("toggleScanBtn");
 
+  scannerSessionId++;
   resetBackendScannerCache();
 
   if (selectedCameraId === "esp32") {
@@ -313,7 +325,7 @@ async function startKioskStream() {
     btn.className =
       "bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-4 py-1.5 rounded-lg shadow-sm transition";
     updateLcdBanner("NO_FACE", "ESP32-CAM Active — Center Face in Frame");
-    scanInterval = setInterval(captureAndVerifyFrame, 450);
+    scanInterval = setInterval(captureAndVerifyFrame, 320);
     return;
   }
 
@@ -346,7 +358,7 @@ async function startKioskStream() {
     btn.className =
       "bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-4 py-1.5 rounded-lg shadow-sm transition";
     updateLcdBanner("NO_FACE", "Center Face in Frame");
-    scanInterval = setInterval(captureAndVerifyFrame, 450);
+    scanInterval = setInterval(captureAndVerifyFrame, 380);
   } catch (err) {
     handleCameraError(err, "kiosk");
   }
@@ -354,6 +366,16 @@ async function startKioskStream() {
 
 function stopKioskStream() {
   isScannerActive = false;
+  scannerSessionId++;
+  isVerifyingFrame = false;
+
+  if (activeVerifyAbortController) {
+    try {
+      activeVerifyAbortController.abort();
+    } catch (_) {}
+    activeVerifyAbortController = null;
+  }
+
   if (scanInterval) {
     clearInterval(scanInterval);
     scanInterval = null;
@@ -386,9 +408,32 @@ function stopKioskStream() {
   updateLcdBanner("STANDBY", "Standby — Press Start Scanner");
 }
 
+function grabRenderedEspImageBase64(target) {
+  const img = document.getElementById(
+    target === "kiosk" ? "kioskEspImg" : "enrollEspImg",
+  );
+  const canvas = document.getElementById(
+    target === "kiosk" ? "kioskCanvas" : "enrollCanvas",
+  );
+  if (!img || !img.complete || !img.naturalWidth) return "";
+
+  try {
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch (_) {
+    return "";
+  }
+}
+
 async function captureCurrentFrameBase64(target) {
   const isEsp = selectedCameraId === "esp32";
   if (isEsp) {
+    // Capture the exact rendered MJPEG frame directly in zero-latency sync with the live video
+    const directBase64 = grabRenderedEspImageBase64(target);
+    if (directBase64) return directBase64;
+
     const res = await fetch(`/api/esp32/proxy_capture?t=${Date.now()}`, {
       cache: "no-store",
     });
@@ -418,15 +463,24 @@ async function captureCurrentFrameBase64(target) {
 async function captureAndVerifyFrame() {
   if (!isScannerActive || isVerifyingFrame) return;
   isVerifyingFrame = true;
+  const currentSession = scannerSessionId;
+  activeVerifyAbortController = new AbortController();
 
   try {
     const isEsp = selectedCameraId === "esp32";
     const imageBase64 = await captureCurrentFrameBase64("kiosk");
-    if (!imageBase64 || !isScannerActive) return;
+    if (
+      !imageBase64 ||
+      !isScannerActive ||
+      currentSession !== scannerSessionId
+    ) {
+      return;
+    }
 
     const res = await fetch("/api/verify_frame", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: activeVerifyAbortController.signal,
       body: JSON.stringify({
         image: imageBase64,
         source: isEsp ? "esp32" : "webcam",
@@ -434,8 +488,11 @@ async function captureAndVerifyFrame() {
     });
     const data = await res.json();
 
-    // Discard late response if the user stopped the scanner while request was in flight
-    if (!isScannerActive) return;
+    // Discard late response if the user stopped or restarted the scanner while request was in flight
+    if (!isScannerActive || currentSession !== scannerSessionId) {
+      updateLcdBanner("STANDBY", "Standby — Press Start Scanner");
+      return;
+    }
 
     updateLcdBanner(data.status, data.message);
 
@@ -443,8 +500,9 @@ async function captureAndVerifyFrame() {
       loadDashboardData();
     }
   } catch (_) {
-    // Ignore transient network hiccups during continuous loop
+    // Ignore aborted or transient network hiccups during continuous loop
   } finally {
+    activeVerifyAbortController = null;
     isVerifyingFrame = false;
   }
 }
