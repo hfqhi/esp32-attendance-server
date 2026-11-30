@@ -7,6 +7,8 @@
 #include "FS.h"
 #include "SD_MMC.h"
 #include "time.h"
+#include <sys/time.h>
+#include "driver/gpio.h"
 
 // ==========================================
 // 1. NETWORK & SERVER CONFIGURATION
@@ -14,7 +16,7 @@
 const char* WIFI_SSID     = "CutieNet";
 const char* WIFI_PASSWORD = "CutiePie@123";
 
-// Replace 192.168.1.100 with your laptop's IPv4 address from `ipconfig`
+// Replace 192.168.1.5 with your laptop's IPv4 address from `ipconfig`
 const char* SERVER_BASE   = "http://192.168.1.5:5000";
 
 // Philippine Standard Time (UTC+8)
@@ -67,18 +69,24 @@ bool buzzerAvailable = false;
 bool sdAvailable = false;
 bool serverReachable = false;
 
+unsigned long lastTelemetryMs = 0;
 unsigned long lastSyncMs = 0;
 unsigned long lastReconcileMs = 0;
 unsigned long lastLcdClockMs = 0;
+unsigned long lastAutonomousScanMs = 0;
 unsigned long lastOfflineCheckMs = 0;
 unsigned long lastOfflineSaveMs = 0;
+bool ntpInitialized = false;
 
+const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 120;
+const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1200;
 const unsigned long SYNC_INTERVAL_MS = 2200;
 const unsigned long RECONCILE_INTERVAL_MS = 20000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
-const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1500;
-const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 6000;
-const int MAX_OFFLINE_BUFFER_FILES = 25;
+const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 650;
+const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1200;
+const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 3500;
+const int MAX_OFFLINE_BUFFER_FILES = 60;
 
 // LCD & Buzzer Live State
 String currentClassStatus = "No Active Class";
@@ -86,16 +94,16 @@ String lcdLastRow1 = "";
 String lcdLastRow2 = "";
 bool lcdAlertActive = false;
 unsigned long lcdAlertUntilMs = 0;
-int lastHandledScanSeq = 0;
+int lastHandledScanSeq = -1;
 
-// Non-blocking Buzzer State Machine
+// Non-blocking Buzzer State Machine (matches working firmware)
 int buzzerRemainingBeeps = 0;
 unsigned long buzzerOnMs = 0;
 unsigned long buzzerOffMs = 0;
 unsigned long buzzerNextToggleMs = 0;
 bool buzzerSounding = false;
 
-// Offline Motion Gate State
+// Offline Motion / Presence Gate State
 uint8_t prevSample[64] = {0};
 size_t prevFrameLen = 0;
 RTC_DATA_ATTR uint32_t bufferCounter = 1;
@@ -244,7 +252,7 @@ bool initI2CLcd() {
 
   lcdBeginHardware(detectedAddr);
   lcdAvailable = true;
-  writeLcdLines("ES-SEE v2 Node", "Connecting...");
+  writeLcdLines("CPE-3B Scanner", "Connecting...");
   Serial.printf("[LCD] Initialized 16x2 at 0x%02X (SDA=%d, SCL=%d, 50kHz)\n", detectedAddr, usedSda, usedScl);
   return true;
 }
@@ -253,7 +261,6 @@ bool initI2CLcd() {
 // 4. NON-BLOCKING MM-FMD LOW-LEVEL BUZZER
 // ==========================================
 bool initBuzzer() {
-  // Release UART0 TX so GPIO 1 (U0T) can be probed and driven cleanly
   Serial.flush();
   Serial.end();
   delay(20);
@@ -266,7 +273,6 @@ bool initBuzzer() {
   delayMicroseconds(500);
   int lowState = digitalRead(BUZZER_PIN);
 
-  // Re-open TX-only Serial (RX = -1 keeps GPIO 3 dedicated to I2C SCL)
   Serial.begin(115200, SERIAL_8N1, -1, 1);
   delay(20);
 
@@ -305,12 +311,14 @@ void serviceBuzzer() {
   if (!buzzerAvailable) return;
   if (buzzerRemainingBeeps <= 0 && !buzzerSounding) return;
   unsigned long now = millis();
-  if (now < buzzerNextToggleMs) return;
+  if ((long)(now - buzzerNextToggleMs) < 0) return;
 
   if (buzzerSounding) {
     digitalWrite(BUZZER_PIN, BUZZER_IDLE_LEVEL);
     buzzerSounding = false;
-    buzzerRemainingBeeps--;
+    if (buzzerRemainingBeeps > 0) {
+      buzzerRemainingBeeps--;
+    }
     if (buzzerRemainingBeeps > 0) {
       buzzerNextToggleMs = now + buzzerOffMs;
     }
@@ -321,42 +329,70 @@ void serviceBuzzer() {
   }
 }
 
-void showLcdScanAlert(const String& row1, const String& row2, unsigned long holdMs = 4000) {
+void showLcdScanAlert(const String& row1, const String& row2, unsigned long holdMs = 3500) {
   lcdAlertActive = true;
   lcdAlertUntilMs = millis() + holdMs;
   writeLcdLines(row1, row2);
 }
 
 void handleScanFeedback(const String& status, const String& studentName, const String& subjectCode, const String& attStatus) {
+  if (status.length() == 0 || status == "NO_FACE" || status == "IDLE" || status == "ERROR") return;
+
   String dispName = studentName.length() > 0 ? studentName : "Student";
   String subjTag = subjectCode.length() > 0 ? subjectCode : "CLASS";
 
   if (status == "LOGGED") {
     if (attStatus == "LATE") {
-      showLcdScanAlert("LATE - " + subjTag, dispName, 4000);
+      showLcdScanAlert("LATE - " + subjTag, dispName, 3500);
       triggerBuzzerPattern(2, 120, 90);
     } else {
-      showLcdScanAlert("PRESENT - " + subjTag, dispName, 4000);
+      showLcdScanAlert("PRESENT - " + subjTag, dispName, 3500);
       triggerBuzzerPattern(1, 160, 0);
     }
   } else if (status == "ALREADY_LOGGED") {
-    showLcdScanAlert("ALREADY LOGGED", dispName, 3500);
+    showLcdScanAlert("ALREADY LOGGED", dispName, 3000);
     triggerBuzzerPattern(2, 75, 75);
   } else if (status == "NO_CLASS") {
-    showLcdScanAlert("NO ACTIVE CLASS", dispName, 3500);
+    showLcdScanAlert("NO ACTIVE CLASS", dispName, 3000);
     triggerBuzzerPattern(2, 75, 75);
+  } else if (status == "NOT_ENROLLED") {
+    showLcdScanAlert("NOT ENROLLED", dispName, 3000);
+    triggerBuzzerPattern(3, 85, 65);
   } else if (status == "UNKNOWN" || status == "SPOOF") {
-    showLcdScanAlert("ACCESS DENIED", status == "SPOOF" ? "Spoof Blocked" : "Unknown Face", 3500);
+    showLcdScanAlert("ACCESS DENIED", status == "SPOOF" ? "Spoof Blocked" : "Unknown Face", 3000);
     triggerBuzzerPattern(3, 100, 75);
   }
 }
 
 // ==========================================
-// 5. CLOCK, TIMESTAMP & SD DIRECTORY HELPERS
+// 5. CLOCK, SERVER RTC SYNC & SD HELPERS
 // ==========================================
 void keepFlashGroundedOff() {
   pinMode(FLASH_LED_PIN, OUTPUT);
   digitalWrite(FLASH_LED_PIN, LOW);
+}
+
+void syncClockFromServerTime(const char* serverTimeStr) {
+  if (!serverTimeStr || strlen(serverTimeStr) < 19) return;
+  int yr = 0, mo = 0, dy = 0, hr = 0, mi = 0, sc = 0;
+  if (sscanf(serverTimeStr, "%d-%d-%d %d:%d:%d", &yr, &mo, &dy, &hr, &mi, &sc) == 6 && yr >= 2024) {
+    struct tm tmServer = {};
+    tmServer.tm_year = yr - 1900;
+    tmServer.tm_mon = mo - 1;
+    tmServer.tm_mday = dy;
+    tmServer.tm_hour = hr;
+    tmServer.tm_min = mi;
+    tmServer.tm_sec = sc;
+    tmServer.tm_isdst = -1;
+
+    setenv("TZ", "CST-8", 1);
+    tzset();
+    time_t epoch = mktime(&tmServer);
+    if (epoch > 1700000000) {
+      struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+      settimeofday(&tv, nullptr);
+    }
+  }
 }
 
 void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2Out) {
@@ -374,7 +410,6 @@ void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2
     const char* ampm = (tinfo.tm_hour >= 12) ? "PM" : "AM";
     snprintf(time12, sizeof(time12), "%d:%02d%s", hr, tinfo.tm_min, ampm);
 
-    // 16-char fit: "Fri Nov27 11:45PM"
     lcdLine2Out = String(dayShort) + " " + String(monShort) + String(dayNum) + " " + String(time12);
     dateIsoOut = String(dIso);
     timeFileOut = String(tFile);
@@ -383,7 +418,7 @@ void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2
     snprintf(idxBuf, sizeof(idxBuf), "SEQ-%04lu", (unsigned long)bufferCounter++);
     dateIsoOut = "0000-00-00";
     timeFileOut = String(idxBuf);
-    lcdLine2Out = "Syncing Clock...";
+    lcdLine2Out = "Offline Mode";
   }
 }
 
@@ -399,7 +434,7 @@ void refreshIdleLcdDisplay() {
 
   String dateIso, timeFile, lcdLine2;
   readClockSnapshot(dateIso, timeFile, lcdLine2);
-  String topRow = serverReachable ? currentClassStatus : "Offline Standby";
+  String topRow = serverReachable ? currentClassStatus : "Offline Scanner";
   writeLcdLines(topRow, lcdLine2);
 }
 
@@ -437,13 +472,13 @@ String urlEncodeParam(const String& str) {
 }
 
 // ==========================================
-// 6. STRICT OFFLINE MOTION GATE
+// 6. SCENE ACTIVITY GATE (OFFLINE BUFFERING)
 // ==========================================
-bool hasSignificantOfflineMotion(camera_fb_t* fb) {
-  if (!fb || fb->len < 2048) return false;
+bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 8, float minSizeRatio = 0.05f) {
+  if (!fb || fb->len < 1500) return false;
 
   long lenDiff = abs((long)fb->len - (long)prevFrameLen);
-  bool sizeChanged = (prevFrameLen > 0) && (lenDiff > (long)(prevFrameLen * 0.16));
+  bool sizeChanged = (prevFrameLen > 0) && (lenDiff > (long)(prevFrameLen * minSizeRatio));
 
   uint8_t currSample[64];
   size_t usable = fb->len > 512 ? fb->len - 512 : fb->len;
@@ -455,7 +490,7 @@ bool hasSignificantOfflineMotion(camera_fb_t* fb) {
     size_t idx = 256 + i * step;
     if (idx >= fb->len) idx = fb->len - 1;
     currSample[i] = fb->buf[idx];
-    if (abs((int)currSample[i] - (int)prevSample[i]) > 28) {
+    if (abs((int)currSample[i] - (int)prevSample[i]) > 18) {
       diffCount++;
     }
     prevSample[i] = currSample[i];
@@ -463,8 +498,8 @@ bool hasSignificantOfflineMotion(camera_fb_t* fb) {
   bool firstRun = (prevFrameLen == 0);
   prevFrameLen = fb->len;
 
-  if (firstRun) return false;
-  return sizeChanged && (diffCount >= 26);
+  if (firstRun) return true;
+  return sizeChanged || (diffCount >= minDiffPixels);
 }
 
 // ==========================================
@@ -495,7 +530,6 @@ bool initCamera() {
 
   bool hasPsram = psramFound();
   if (hasPsram) {
-    // Low-latency VGA (640x480) with GRAB_LATEST so DMA never queues stale frames
     config.frame_size   = FRAMESIZE_VGA;
     config.jpeg_quality = 14;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
@@ -557,7 +591,7 @@ bool initMicroSD() {
   ensureDir("/captured_proofs");
   ensureDir("/attendance_logs");
   ensureDir("/offline_buffer");
-  Serial.println("[SD] Ready (/captured_proofs, /attendance_logs, /enrolled_faces).");
+  Serial.println("[SD] Ready (/captured_proofs, /attendance_logs, /enrolled_faces, /offline_buffer).");
   return true;
 }
 
@@ -600,8 +634,8 @@ void bufferFrameOnlyWhenOffline(camera_fb_t* fb, const String& dateIso, const St
     img.flush();
     img.close();
     lastOfflineSaveMs = millis();
-    showLcdScanAlert("OFFLINE SAVED", timeFile, 2500);
-    triggerBuzzerPattern(1, 90, 0);
+    showLcdScanAlert("OFFLINE SAVED", timeFile, 2400);
+    triggerBuzzerPattern(1, 130, 0);
   }
   keepFlashGroundedOff();
 }
@@ -613,6 +647,7 @@ void flushAndDeleteOfflineBufferToServer() {
 
   File entry = root.openNextFile();
   while (entry) {
+    serviceBuzzer();
     if (!entry.isDirectory()) {
       String entryPath = String(entry.path());
       String capDate, capTime;
@@ -655,13 +690,124 @@ void flushAndDeleteOfflineBufferToServer() {
 }
 
 // ==========================================
-// 9. FULL 1:1 MICROSD SYNC & SCAN TELEMETRY
+// 9. AUTONOMOUS DIRECT SCANNER (WORKS WITHOUT WEB DASHBOARD)
 // ==========================================
+void runAutonomousServerScan() {
+  if (!serverReachable || WiFi.status() != WL_CONNECTED) return;
+
+  camera_fb_t* stale = esp_camera_fb_get();
+  if (stale) esp_camera_fb_return(stale);
+
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) return;
+
+  HTTPClient http;
+  http.begin(String(SERVER_BASE) + "/api/verify_frame");
+  http.addHeader("Content-Type", "image/jpeg");
+  http.addHeader("X-Camera-Source", "esp32");
+  http.setTimeout(1500);
+
+  int code = http.POST(fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      int scanSeq      = doc["scan_seq"] | -1;
+      String status    = doc["status"] | "";
+      String stuName   = doc["student_name"] | "";
+      String subjCode  = doc["subject_code"] | "";
+      String attStatus = doc["attendance_status"] | status;
+
+      bool isNewEvent = true;
+      if (scanSeq >= 0) {
+        if (scanSeq < lastHandledScanSeq) {
+          lastHandledScanSeq = scanSeq;
+        } else if (scanSeq > lastHandledScanSeq) {
+          lastHandledScanSeq = scanSeq;
+        } else {
+          isNewEvent = false;
+        }
+      }
+
+      if (status == "UNKNOWN" && stuName.length() == 0) {
+        stuName = "Unknown Face";
+      } else if (status == "SPOOF" && stuName.length() == 0) {
+        stuName = "Spoof Blocked";
+      }
+
+      if (isNewEvent && status != "NO_FACE" && status != "ERROR" && status.length() > 0) {
+        handleScanFeedback(status, stuName, subjCode, attStatus);
+      }
+    }
+  } else {
+    serverReachable = false;
+  }
+
+  http.end();
+  keepFlashGroundedOff();
+}
+
+// ==========================================
+// 10. FAST ZERO-DELAY TELEMETRY & 1:1 MICROSD SYNC
+// ==========================================
+void pollFastTelemetry() {
+  if (WiFi.status() != WL_CONNECTED) {
+    serverReachable = false;
+    return;
+  }
+
+  HTTPClient http;
+  http.begin(String(SERVER_BASE) + "/api/esp32/telemetry");
+  http.setConnectTimeout(serverReachable ? 450 : 280);
+  http.setTimeout(serverReachable ? 450 : 280);
+
+  int code = http.GET();
+  if (code == 200) {
+    bool wasOffline = !serverReachable;
+    serverReachable = true;
+
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      const char* clsStatus = doc["class_status"] | "";
+      if (strlen(clsStatus) > 0) {
+        currentClassStatus = String(clsStatus);
+      }
+
+      JsonObject lastScan = doc["last_scan"];
+      if (!lastScan.isNull()) {
+        int seq = lastScan["seq"] | 0;
+        if (seq < lastHandledScanSeq) {
+          lastHandledScanSeq = 0;
+        }
+        if (lastHandledScanSeq < 0) {
+          lastHandledScanSeq = seq;
+        } else if (seq > lastHandledScanSeq) {
+          lastHandledScanSeq = seq;
+          String sStatus = lastScan["status"] | "";
+          String sName   = lastScan["student_name"] | "";
+          String sSubj   = lastScan["subject_code"] | "";
+          String sAtt    = lastScan["attendance_status"] | "";
+          handleScanFeedback(sStatus, sName, sSubj, sAtt);
+        }
+      }
+    }
+
+    if (wasOffline) {
+      flushAndDeleteOfflineBufferToServer();
+    }
+  } else {
+    serverReachable = false;
+  }
+
+  http.end();
+}
+
 void acknowledgeSyncTask(int taskId) {
   HTTPClient ack;
   ack.begin(String(SERVER_BASE) + "/api/esp32/sync_ack");
   ack.addHeader("Content-Type", "application/json");
-  ack.setTimeout(1200);
+  ack.setTimeout(800);
   ack.POST("{\"id\":" + String(taskId) + "}");
   ack.end();
 }
@@ -673,7 +819,7 @@ bool downloadFileFromServerToSd(const String& localRelPath, const String& sdPath
   HTTPClient dl;
   String url = String(SERVER_BASE) + "/api/esp32/download_sync_file?path=" + urlEncodeParam(localRelPath);
   dl.begin(url);
-  dl.setTimeout(2500);
+  dl.setTimeout(2000);
 
   int code = dl.GET();
   if (code == 200) {
@@ -703,7 +849,7 @@ void processPendingSdSyncTasks() {
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/sync_tasks");
-  http.setTimeout(1200);
+  http.setTimeout(900);
 
   if (http.GET() == 200) {
     JsonDocument doc;
@@ -713,24 +859,10 @@ void processPendingSdSyncTasks() {
         currentClassStatus = String(clsStatus);
       }
 
-      JsonObject lastScan = doc["last_scan"];
-      if (!lastScan.isNull()) {
-        int seq = lastScan["seq"] | 0;
-        if (seq > 0 && lastHandledScanSeq == 0) {
-          lastHandledScanSeq = seq;
-        } else if (seq > lastHandledScanSeq) {
-          lastHandledScanSeq = seq;
-          String sStatus   = lastScan["status"] | "";
-          String sName     = lastScan["student_name"] | "";
-          String sSubj     = lastScan["subject_code"] | "";
-          String sAtt      = lastScan["attendance_status"] | "";
-          handleScanFeedback(sStatus, sName, sSubj, sAtt);
-        }
-      }
-
       if (sdAvailable) {
         JsonArray tasks = doc["tasks"].as<JsonArray>();
         for (JsonObject t : tasks) {
+          serviceBuzzer();
           int taskId          = t["id"] | -1;
           String action       = t["action"] | "";
           String sdPath       = t["sd_path"] | "";
@@ -764,7 +896,7 @@ void reconcileFullSdManifest() {
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/reconcile_manifest");
-  http.setTimeout(2000);
+  http.setTimeout(1500);
 
   if (http.GET() == 200) {
     JsonDocument doc;
@@ -798,7 +930,8 @@ bool sendHeartbeatToServer() {
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/register");
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(1000);
+  http.setConnectTimeout(serverReachable ? 600 : 300);
+  http.setTimeout(serverReachable ? 600 : 300);
 
   String body = "{\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   int code = http.POST(body);
@@ -808,6 +941,10 @@ bool sendHeartbeatToServer() {
       const char* clsStatus = doc["class_status"] | "";
       if (strlen(clsStatus) > 0) {
         currentClassStatus = String(clsStatus);
+      }
+      const char* srvTime = doc["server_time"] | "";
+      if (strlen(srvTime) > 0) {
+        syncClockFromServerTime(srvTime);
       }
     }
   }
@@ -825,10 +962,9 @@ bool sendHeartbeatToServer() {
 }
 
 // ==========================================
-// 10. HIGH-SPEED WEB DASHBOARD STREAMING ENDPOINTS
+// 11. HIGH-SPEED WEB DASHBOARD STREAMING ENDPOINTS
 // ==========================================
 void handleSingleCapture() {
-  // Flush any buffered frame first so capture is strictly real-time
   camera_fb_t* stale = esp_camera_fb_get();
   if (stale) esp_camera_fb_return(stale);
 
@@ -871,7 +1007,7 @@ void serviceMjpegStream() {
 }
 
 // ==========================================
-// 11. SETUP & MAIN LOOP
+// 12. SETUP & MAIN LOOP
 // ==========================================
 void setup() {
   keepFlashGroundedOff();
@@ -879,15 +1015,12 @@ void setup() {
   // TX-only on GPIO 1 (RX = -1) so UART0 never hijacks GPIO 3 (I2C SCL)
   Serial.begin(115200, SERIAL_8N1, -1, 1);
   delay(200);
-  Serial.println("\n=== CPE-3B ESP32-CAM v2 (MB102 + Level Shifter + 50kHz LCD + MM-FMD Buzzer) ===");
+  Serial.println("\n=== CPE-3B Attendance System ESP32-CAM Node ===");
 
   pinMode(ONBOARD_LED_PIN, OUTPUT);
   digitalWrite(ONBOARD_LED_PIN, HIGH);
 
-  // Initialize camera first so DMA/PSRAM gets clean, unfragmented heap
   bool camOk = initCamera();
-
-  // Probe & initialize PCF8574 16x2 LCD at 50 kHz across the level shifter
   initI2CLcd();
 
   if (!camOk) {
@@ -914,32 +1047,32 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("\n[WIFI] Online at http://%s\n", WiFi.localIP().toString().c_str());
     configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
+    ntpInitialized = true;
 
     camHttpServer.on("/capture", HTTP_GET, handleSingleCapture);
     camHttpServer.begin();
     streamServer.begin();
 
     if (sendHeartbeatToServer()) {
+      pollFastTelemetry();
       flushAndDeleteOfflineBufferToServer();
       processPendingSdSyncTasks();
       reconcileFullSdManifest();
     }
   } else {
-    Serial.println("\n[WIFI] Offline — standing by");
+    Serial.println("\n[WIFI] Offline — autonomous SD capture active");
   }
 
-  // Probe MM-FMD Low-Level Buzzer on GPIO 1 (U0T) last and hand U0T over from UART
+  // Hand GPIO 1 (U0T) over to the MM-FMD Low-Level Buzzer after LCD & Wi-Fi init
   initBuzzer();
 
-  // Synchronized audio-visual startup confirmation
   if (WiFi.status() == WL_CONNECTED) {
-    String readyTop = serverReachable ? "ES-SEE v2 Ready" : "Server Offline";
+    String readyTop = serverReachable ? "CPE-3B Ready" : "Server Offline";
     showLcdScanAlert(readyTop, WiFi.localIP().toString(), 2500);
-    if (serverReachable) {
-      triggerBuzzerPattern(1, 110, 0);
-    }
+    triggerBuzzerPattern(serverReachable ? 1 : 2, 110, 80);
   } else {
-    refreshIdleLcdDisplay();
+    showLcdScanAlert("Offline Scanner", sdAvailable ? "SD Ready" : "No SD Card", 2500);
+    triggerBuzzerPattern(2, 110, 80);
   }
 
   keepFlashGroundedOff();
@@ -948,21 +1081,40 @@ void setup() {
 void loop() {
   serviceBuzzer();
 
+  bool isStreamingLive = false;
+
   if (WiFi.status() == WL_CONNECTED) {
+    if (!ntpInitialized) {
+      configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
+      ntpInitialized = true;
+    }
+
     camHttpServer.handleClient();
     serviceMjpegStream();
     yield();
 
-    bool isStreamingLive = (streamClient && streamClient.connected());
+    isStreamingLive = (streamClient && streamClient.connected());
+
+    // Zero-delay telemetry poll (40ms when server is online, backed off when offline)
+    unsigned long telemInterval = serverReachable ? TELEMETRY_INTERVAL_ONLINE_MS : TELEMETRY_INTERVAL_OFFLINE_MS;
+    if (millis() - lastTelemetryMs >= telemInterval) {
+      lastTelemetryMs = millis();
+      pollFastTelemetry();
+    }
 
     if (millis() - lastSyncMs >= SYNC_INTERVAL_MS) {
       lastSyncMs = millis();
-      if (sendHeartbeatToServer()) {
+      if (sendHeartbeatToServer() && !isStreamingLive) {
         processPendingSdSyncTasks();
       }
     }
 
-    // Defer heavy SD manifest reconciliation when actively streaming live MJPEG to prevent video lag
+    // Autonomous scanner runs directly on ESP32-CAM even when the web dashboard is closed
+    if (!isStreamingLive && serverReachable && (millis() - lastAutonomousScanMs >= AUTONOMOUS_SCAN_INTERVAL_MS)) {
+      lastAutonomousScanMs = millis();
+      runAutonomousServerScan();
+    }
+
     if (!isStreamingLive && (millis() - lastReconcileMs >= RECONCILE_INTERVAL_MS)) {
       lastReconcileMs = millis();
       if (serverReachable) {
@@ -978,11 +1130,12 @@ void loop() {
     refreshIdleLcdDisplay();
   }
 
+  // Autonomous offline MicroSD buffering whenever server is unreachable or Wi-Fi is off
   if (!serverReachable && (millis() - lastOfflineCheckMs >= OFFLINE_CHECK_INTERVAL_MS)) {
     lastOfflineCheckMs = millis();
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
-      if (hasSignificantOfflineMotion(fb)) {
+      if (hasSceneActivity(fb, 8, 0.05f)) {
         String dateIso, timeFile, lcdLine2;
         readClockSnapshot(dateIso, timeFile, lcdLine2);
         bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
