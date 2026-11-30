@@ -9,6 +9,7 @@ let selectedScheduleDayFilter = "ALL";
 let logViewMode = "table";
 let calYear = new Date().getFullYear();
 let calMonth = new Date().getMonth();
+let selectedCalendarDate = "";
 
 const DAYS_LIST = [
   "Monday",
@@ -279,23 +280,38 @@ async function loadDashboardData() {
   filterSubSel.innerHTML = `<option value="">All Subjects</option>`;
   filterStuSel.innerHTML = `<option value="">All Students</option>`;
 
-  const uniqueSubjects = new Set();
+  const uniqueSubjects = new Map();
   cachedSchedules.forEach((s) => {
     if (!uniqueSubjects.has(s.subject)) {
-      uniqueSubjects.add(s.subject);
-      const optLabel = s.subject_code
-        ? `${s.subject_code} • ${s.subject}`
-        : s.subject;
-      filterSubSel.innerHTML += `<option value="${s.subject}">${optLabel}</option>`;
+      uniqueSubjects.set(
+        s.subject,
+        s.subject_code ? `${s.subject_code} • ${s.subject}` : s.subject,
+      );
     }
+  });
+  cachedLogs.forEach((l) => {
+    if (l.subject && !uniqueSubjects.has(l.subject)) {
+      uniqueSubjects.set(
+        l.subject,
+        l.subject_code ? `${l.subject_code} • ${l.subject}` : l.subject,
+      );
+    }
+  });
+
+  uniqueSubjects.forEach((label, subjValue) => {
+    filterSubSel.innerHTML += `<option value="${subjValue}">${label}</option>`;
   });
 
   cachedStudents.forEach((st) => {
     filterStuSel.innerHTML += `<option value="${st.student_id}">${st.full_name}</option>`;
   });
 
-  filterSubSel.value = prevFilterSub;
-  filterStuSel.value = prevFilterStu;
+  filterSubSel.value = uniqueSubjects.has(prevFilterSub) ? prevFilterSub : "";
+  filterStuSel.value = cachedStudents.some(
+    (s) => s.student_id === prevFilterStu,
+  )
+    ? prevFilterStu
+    : "";
 
   renderRecentScans();
   refreshLogsDisplay();
@@ -535,6 +551,11 @@ function refreshLogsDisplay() {
 
   renderDayGroupedLogsTable(filtered);
   renderAttendanceCalendar(filtered);
+
+  // Sync the calendar bottom detail box with the active student/subject/date filter
+  if (selectedCalendarDate) {
+    inspectCalendarDate(selectedCalendarDate);
+  }
 }
 
 function renderDayGroupedLogsTable(filteredLogs) {
@@ -680,6 +701,7 @@ function renderAttendanceCalendar(filteredLogs) {
       const dateKey = `${yyyy}-${mm}-${dd}`;
       const inCurrentMonth = cellDate.getMonth() === calMonth;
       const isToday = dateKey === todayStr;
+      const isSelected = dateKey === selectedCalendarDate;
 
       const dayLogs = logsByDate[dateKey] || [];
       const barsHtml = dayLogs
@@ -704,8 +726,14 @@ function renderAttendanceCalendar(filteredLogs) {
           ? `<div class="text-[10px] text-slate-400 pl-1">+${dayLogs.length - 3} more</div>`
           : "";
 
+      const cellStateBg = isSelected
+        ? "bg-sky-500/15 ring-1 ring-inset ring-sky-400/60"
+        : inCurrentMonth
+          ? "bg-slate-950/40"
+          : "bg-slate-900/40 opacity-45";
+
       html += `
-        <div onclick="inspectCalendarDate('${dateKey}')" class="min-h-[96px] p-1.5 border-r last:border-r-0 border-slate-800/80 cursor-pointer transition hover:bg-slate-800/50 ${inCurrentMonth ? "bg-slate-950/40" : "bg-slate-900/40 opacity-45"}">
+        <div onclick="inspectCalendarDate('${dateKey}')" class="min-h-[96px] p-1.5 border-r last:border-r-0 border-slate-800/80 cursor-pointer transition hover:bg-slate-800/50 ${cellStateBg}">
           <div class="flex justify-between items-center mb-1">
             <span class="text-xs font-semibold ${isToday ? "px-1.5 py-0.5 rounded bg-sky-500 text-slate-950" : "text-slate-300"}">${cellDate.getDate()}</span>
           </div>
@@ -720,6 +748,7 @@ function renderAttendanceCalendar(filteredLogs) {
 }
 
 function inspectCalendarDate(dateKey) {
+  selectedCalendarDate = dateKey;
   const stuFilter = document.getElementById("filterStudent").value;
   const subFilter = document.getElementById("filterSubject").value;
   const filtered = cachedLogs.filter((l) => {
@@ -782,10 +811,16 @@ function jumpCalendarToday() {
   const now = new Date();
   calYear = now.getFullYear();
   calMonth = now.getMonth();
+  selectedCalendarDate = "";
+  document.getElementById("calendarDayDetail").textContent =
+    "Click a date above to view attendance details.";
   refreshLogsDisplay();
 }
 
 function openStudentCalendar(studentId) {
+  selectedCalendarDate = "";
+  document.getElementById("calendarDayDetail").textContent =
+    "Click a date above to view attendance details.";
   switchTab("logs");
   setTimeout(() => {
     document.getElementById("logDateScope").value = "all";
@@ -1026,6 +1061,7 @@ async function deleteSchedule(id) {
 async function clearTestLogs() {
   if (!confirm("Clear all attendance logs?")) return;
   await fetch("/api/logs/clear", { method: "DELETE" });
+  selectedCalendarDate = "";
   document.getElementById("calendarDayDetail").textContent =
     "Click a date above to view attendance details.";
   loadDashboardData();
