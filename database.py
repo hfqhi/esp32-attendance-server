@@ -35,6 +35,15 @@ def init_db():
     """)
 
     cursor.execute("""
+        CREATE TABLE IF NOT EXISTS student_subjects (
+            student_id TEXT NOT NULL,
+            subject_code TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL,
+            PRIMARY KEY (student_id, subject)
+        )
+    """)
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS schedules (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             day_of_week TEXT NOT NULL DEFAULT 'Monday',
@@ -83,240 +92,340 @@ def init_db():
     if "proof_image" not in log_cols:
         cursor.execute("ALTER TABLE attendance_logs ADD COLUMN proof_image TEXT NOT NULL DEFAULT ''")
 
+    # Migrate legacy student_subjects table schema if it existed without `subject` or `subject_code`
+    ss_cols = [r["name"] for r in cursor.execute("PRAGMA table_info(student_subjects)").fetchall()]
+    if ss_cols and "subject" not in ss_cols:
+        migrated_rows = []
+        if "subject_name" in ss_cols:
+            legacy_rows = cursor.execute("SELECT student_id, subject_name FROM student_subjects").fetchall()
+            for lr in legacy_rows:
+                s_name = (lr["subject_name"] or "").strip()
+                if not s_name:
+                    continue
+                sc_row = cursor.execute(
+                    "SELECT subject_code FROM schedules WHERE LOWER(subject) = LOWER(?) AND subject_code != '' LIMIT 1",
+                    (s_name,),
+                ).fetchone()
+                migrated_rows.append((lr["student_id"], sc_row["subject_code"] if sc_row else "", s_name))
+        elif "schedule_id" in ss_cols:
+            legacy_rows = cursor.execute("""
+                SELECT ss.student_id, sc.subject_code, sc.subject
+                FROM student_subjects ss
+                JOIN schedules sc ON sc.id = ss.schedule_id
+            """).fetchall()
+            for lr in legacy_rows:
+                migrated_rows.append((lr["student_id"], lr["subject_code"] or "", lr["subject"]))
+        elif "subject_code" in ss_cols:
+            legacy_rows = cursor.execute("""
+                SELECT ss.student_id, ss.subject_code, sc.subject
+                FROM student_subjects ss
+                JOIN schedules sc ON LOWER(sc.subject_code) = LOWER(ss.subject_code)
+            """).fetchall()
+            for lr in legacy_rows:
+                migrated_rows.append((lr["student_id"], lr["subject_code"] or "", lr["subject"]))
+
+        cursor.execute("DROP TABLE student_subjects")
+        cursor.execute("""
+            CREATE TABLE student_subjects (
+                student_id TEXT NOT NULL,
+                subject_code TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL,
+                PRIMARY KEY (student_id, subject)
+            )
+        """)
+        for stu_id, s_code, s_name in migrated_rows:
+            cursor.execute(
+                "INSERT OR IGNORE INTO student_subjects (student_id, subject_code, subject) VALUES (?, ?, ?)",
+                (stu_id, s_code, s_name),
+            )
+    elif ss_cols and "subject_code" not in ss_cols:
+        cursor.execute("ALTER TABLE student_subjects ADD COLUMN subject_code TEXT NOT NULL DEFAULT ''")
+        cursor.execute("""
+            UPDATE student_subjects
+            SET subject_code = (
+                SELECT s.subject_code FROM schedules s
+                WHERE LOWER(s.subject) = LOWER(student_subjects.subject) AND s.subject_code != ''
+                LIMIT 1
+            )
+            WHERE subject_code = ''
+        """)
+
+    # Normalize any legacy Windows backslashes in stored proof_image paths
+    cursor.execute("UPDATE attendance_logs SET proof_image = REPLACE(proof_image, '\\', '/') WHERE proof_image LIKE '%\\%'")
+
+    # Backfill subject_code in attendance_logs from schedules where missing
+    cursor.execute("""
+        UPDATE attendance_logs
+        SET subject_code = (
+            SELECT s.subject_code FROM schedules s
+            WHERE LOWER(s.subject) = LOWER(attendance_logs.subject) AND s.subject_code != ''
+            LIMIT 1
+        )
+        WHERE subject_code = ''
+    """)
+
+    # Migrate legacy students in existing DB who have no subject mappings yet
+    existing_stu_count = cursor.execute("SELECT COUNT(*) FROM students").fetchone()[0]
+    existing_map_count = cursor.execute("SELECT COUNT(*) FROM student_subjects").fetchone()[0]
+    if existing_stu_count > 0 and existing_map_count == 0:
+        distinct_scheds = cursor.execute("""
+            SELECT DISTINCT subject, subject_code FROM schedules WHERE subject != ''
+        """).fetchall()
+        all_stu_ids = cursor.execute("SELECT student_id FROM students").fetchall()
+        for stu in all_stu_ids:
+            for sch in distinct_scheds:
+                cursor.execute(
+                    "INSERT OR IGNORE INTO student_subjects (student_id, subject_code, subject) VALUES (?, ?, ?)",
+                    (stu["student_id"], sch["subject_code"] or "", sch["subject"]),
+                )
+
     conn.commit()
     conn.close()
 
 
+def get_student_subjects(conn, student_id):
+    rows = conn.execute(
+        "SELECT subject_code, subject FROM student_subjects WHERE student_id = ? ORDER BY subject_code, subject",
+        (student_id,),
+    ).fetchall()
+    return [{"subject_code": r["subject_code"], "subject": r["subject"]} for r in rows]
+
+
+def set_student_subjects(conn, student_id, subjects):
+    conn.execute("DELETE FROM student_subjects WHERE student_id = ?", (student_id,))
+    seen = set()
+    for item in subjects or []:
+        if isinstance(item, dict):
+            subj_name = " ".join(str(item.get("subject", "")).split())
+            subj_code = " ".join(str(item.get("subject_code", "")).split()).upper()
+        else:
+            subj_name = " ".join(str(item).split())
+            subj_code = ""
+
+        if not subj_name or subj_name.lower() in seen:
+            continue
+        seen.add(subj_name.lower())
+
+        if not subj_code:
+            row = conn.execute(
+                "SELECT subject_code FROM schedules WHERE LOWER(subject) = LOWER(?) AND subject_code != '' LIMIT 1",
+                (subj_name,),
+            ).fetchone()
+            if row:
+                subj_code = row["subject_code"]
+
+        conn.execute(
+            "INSERT OR IGNORE INTO student_subjects (student_id, subject_code, subject) VALUES (?, ?, ?)",
+            (student_id, subj_code, subj_name),
+        )
+
+
+def is_student_enrolled_in_subject(conn, student_id, subject_name):
+    row = conn.execute(
+        "SELECT 1 FROM student_subjects WHERE student_id = ? AND LOWER(subject) = LOWER(?)",
+        (student_id, subject_name),
+    ).fetchone()
+    return row is not None
+
+
 def queue_sd_sync(conn, action, sd_path, local_rel_path="", payload=""):
-    """Queues an incremental sync instruction for the ESP32-CAM MicroSD database."""
-    conn.execute("DELETE FROM sd_sync_queue WHERE sd_path = ? AND action = ?", (sd_path, action))
+    """Queues a file operation so the ESP32-CAM MicroSD stays 1:1 with local storage."""
+    clean_sd = "/" + sd_path.replace("\\", "/").lstrip("/")
+    clean_local = local_rel_path.replace("\\", "/").lstrip("/")
+
     if action == "DELETE_FILE":
-        conn.execute("DELETE FROM sd_sync_queue WHERE sd_path = ? AND action = 'DOWNLOAD_FILE'", (sd_path,))
+        conn.execute("DELETE FROM sd_sync_queue WHERE sd_path = ?", (clean_sd,))
     elif action == "DOWNLOAD_FILE":
-        conn.execute("DELETE FROM sd_sync_queue WHERE sd_path = ? AND action = 'DELETE_FILE'", (sd_path,))
+        conn.execute("DELETE FROM sd_sync_queue WHERE action = 'DOWNLOAD_FILE' AND sd_path = ?", (clean_sd,))
 
-    conn.execute("""
-        INSERT INTO sd_sync_queue (action, sd_path, local_rel_path, payload, created_at)
-        VALUES (?, ?, ?, ?, ?)
-    """, (action, sd_path, local_rel_path, payload, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-
-
-def sync_daily_csv_both_ends(conn, date_str, subject_code="", subject_name=""):
-    """
-    Generates identical daily CSV logs at:
-      Local: attendance_logs/<Date>/<SubjectCode>/<Date>_<SubjectCode>_attendance.csv
-      SD:    /attendance_logs/<Date>/<SubjectCode>/<Date>_<SubjectCode>_attendance.csv
-    """
-    try:
-        dt_obj = datetime.strptime(date_str, "%Y-%m-%d")
-        day_name = dt_obj.strftime("%A")
-    except ValueError:
-        day_name = datetime.now().strftime("%A")
-
-    subj_slug = sanitize_db_slug(subject_code or subject_name or "General")
-    date_slug = sanitize_db_slug(date_str, "0000-00-00")
-
-    query = "SELECT student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image FROM attendance_logs WHERE date_str = ?"
-    params = [date_str]
-    if subject_code:
-        query += " AND subject_code = ?"
-        params.append(subject_code)
-    elif subject_name:
-        query += " AND subject = ?"
-        params.append(subject_name)
-    query += " ORDER BY id ASC"
-
-    rows = conn.execute(query, params).fetchall()
-
-    csv_filename = f"{date_slug}_{subj_slug}_attendance.csv"
-    local_dir = os.path.join("attendance_logs", date_slug, subj_slug)
-    os.makedirs(local_dir, exist_ok=True)
-    local_csv_path = os.path.join(local_dir, csv_filename)
-    sd_csv_path = f"/attendance_logs/{date_slug}/{subj_slug}/{csv_filename}"
-
-    if not rows:
-        if os.path.exists(local_csv_path):
-            os.remove(local_csv_path)
-        queue_sd_sync(conn, "DELETE_FILE", sd_csv_path)
-        return ""
-
-    with open(local_csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Student ID", "Student Name", "Subject Code", "Subject Name", "Status", "Day", "Date", "Time", "Capture File"])
-        for r in rows:
-            capture_fname = os.path.basename(r["proof_image"]) if r["proof_image"] else ""
-            writer.writerow([
-                r["student_id"],
-                r["full_name"],
-                r["subject_code"] or subj_slug,
-                r["subject"],
-                r["status"],
-                day_name,
-                r["date_str"],
-                r["time_str"],
-                capture_fname,
-            ])
-
-    local_rel = os.path.join("attendance_logs", date_slug, subj_slug, csv_filename).replace("\\", "/")
-    queue_sd_sync(conn, "DOWNLOAD_FILE", sd_csv_path, local_rel_path=local_rel)
-    return local_rel
-
-
-def rebuild_all_daily_csvs(conn):
-    """Ensures every (date_str, subject_code, subject) in attendance_logs has an up-to-date local CSV."""
-    groups = conn.execute("SELECT DISTINCT date_str, subject_code, subject FROM attendance_logs").fetchall()
-    generated = []
-    for g in groups:
-        rel = sync_daily_csv_both_ends(conn, g["date_str"], subject_code=g["subject_code"], subject_name=g["subject"])
-        if rel:
-            generated.append(rel)
-    return generated
-
-
-def time_to_minutes(t_str):
-    parts = str(t_str).strip().split(":")
-    if len(parts) != 2:
-        raise ValueError("Invalid time format")
-    h, m = int(parts[0]), int(parts[1])
-    if not (0 <= h <= 23 and 0 <= m <= 59):
-        raise ValueError("Time out of range")
-    return h * 60 + m
+    conn.execute(
+        "INSERT INTO sd_sync_queue (action, sd_path, local_rel_path, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+        (action, clean_sd, clean_local, payload, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    )
 
 
 def validate_schedule_input(conn, day_of_week, subject_code, subject, start_time, end_time, exclude_id=None):
     if day_of_week not in VALID_DAYS:
-        return "Please select a valid day of the week."
+        return "Select a valid day of the week."
     if not subject_code or not subject or not start_time or not end_time:
         return "Day, Subject Code, Subject Name, Start Time, and End Time are required."
-    if len(subject_code) > 24 or len(subject) > 80:
-        return "Subject Code or Subject Name exceeds maximum length."
+    if start_time >= end_time:
+        return "End time must be after start time."
 
-    try:
-        new_start = time_to_minutes(start_time)
-        new_end = time_to_minutes(end_time)
-    except ValueError:
-        return "Start Time and End Time must be valid 24-hour times (HH:MM)."
-
-    if new_end <= new_start:
-        return "End Time must be later than Start Time."
-
-    query = "SELECT id, subject_code, subject, start_time, end_time FROM schedules WHERE day_of_week = ?"
-    params = [day_of_week]
     if exclude_id is not None:
-        query += " AND id != ?"
-        params.append(exclude_id)
+        overlap = conn.execute("""
+            SELECT subject_code, subject, start_time, end_time
+            FROM schedules
+            WHERE day_of_week = ? AND id != ? AND start_time < ? AND end_time > ?
+        """, (day_of_week, exclude_id, end_time, start_time)).fetchone()
+    else:
+        overlap = conn.execute("""
+            SELECT subject_code, subject, start_time, end_time
+            FROM schedules
+            WHERE day_of_week = ? AND start_time < ? AND end_time > ?
+        """, (day_of_week, end_time, start_time)).fetchone()
 
-    for row in conn.execute(query, params).fetchall():
-        if row["subject_code"].strip().lower() == subject_code.lower() and row["start_time"] == start_time:
-            return f"Duplicate schedule: {subject_code} on {day_of_week} at {start_time} already exists."
-
-        ex_start = time_to_minutes(row["start_time"])
-        ex_end = time_to_minutes(row["end_time"])
-        if new_start < ex_end and new_end > ex_start:
-            label = f"{row['subject_code']} ({row['subject']})" if row["subject_code"] else row["subject"]
-            return f"Time overlap on {day_of_week} with {label} ({row['start_time']} - {row['end_time']})."
-
+    if overlap:
+        return f"Conflicts with {overlap['subject_code']} ({overlap['subject']}) {overlap['start_time']}-{overlap['end_time']} on {day_of_week}."
     return None
 
 
 def get_schedule_at_datetime(target_dt):
-    """Returns (subject_code, subject_name, status) for a specific datetime."""
-    day_name = target_dt.strftime("%A")
-    target_mins = target_dt.hour * 60 + target_dt.minute
+    """Returns (subject_code, subject, attendance_status) for a given datetime, or (None, None, None)."""
+    current_day = target_dt.strftime("%A")
+    current_time = target_dt.strftime("%H:%M")
 
     conn = get_db()
-    schedules = conn.execute("SELECT * FROM schedules WHERE day_of_week = ?", (day_name,)).fetchall()
+    rows = conn.execute("SELECT * FROM schedules WHERE day_of_week = ?", (current_day,)).fetchall()
     conn.close()
 
-    for sched in schedules:
-        start_mins = time_to_minutes(sched["start_time"])
-        end_mins = time_to_minutes(sched["end_time"])
-        if start_mins <= target_mins <= end_mins:
-            status = "LATE" if (target_mins - start_mins) > 15 else "PRESENT"
-            return sched["subject_code"], sched["subject"], status
+    for row in rows:
+        if row["start_time"] <= current_time <= row["end_time"]:
+            start_dt = datetime.strptime(row["start_time"], "%H:%M")
+            curr_dt = datetime.strptime(current_time, "%H:%M")
+            diff_minutes = (curr_dt - start_dt).total_seconds() / 60.0
+            status = "LATE" if diff_minutes > 15 else "PRESENT"
+            return row["subject_code"], row["subject"], status
 
     return None, None, None
 
 
 def get_active_schedule():
-    """Returns (subject_code, subject_name, status) if current day & time falls within a scheduled class."""
+    """Returns (subject_code, subject, attendance_status) for the current day and time."""
     return get_schedule_at_datetime(datetime.now())
 
 
-def _parse_student_enrolled_date(created_at_str, fallback_date):
-    raw = str(created_at_str or "").strip()
-    if len(raw) >= 10:
-        try:
-            return datetime.strptime(raw[:10], "%Y-%m-%d").date()
-        except ValueError:
-            pass
-    return fallback_date
+def sync_daily_csv_both_ends(conn, date_str, subject_code="", subject_name=""):
+    """Writes daily attendance CSV in attendance_logs/<Date>/<Subject>/ and queues SD sync."""
+    os.makedirs("attendance_logs", exist_ok=True)
+    date_folder = sanitize_db_slug(date_str, "Unknown_Date")
+
+    if subject_name:
+        subj_pairs = [(subject_code, subject_name)]
+    else:
+        rows_s = conn.execute(
+            "SELECT DISTINCT subject_code, subject FROM attendance_logs WHERE date_str = ?",
+            (date_str,),
+        ).fetchall()
+        subj_pairs = [(r["subject_code"], r["subject"]) for r in rows_s]
+
+    generated_rel_paths = []
+
+    for s_code, s_name in subj_pairs:
+        if not s_code and s_name:
+            sc_row = conn.execute(
+                "SELECT subject_code FROM schedules WHERE LOWER(subject) = LOWER(?) AND subject_code != '' LIMIT 1",
+                (s_name,),
+            ).fetchone()
+            if sc_row:
+                s_code = sc_row["subject_code"]
+
+        subj_label = f"{s_code}_{s_name}" if s_code and s_name else (s_code or s_name or "General")
+        subj_folder = sanitize_db_slug(subj_label, "General")
+        local_dir = os.path.join("attendance_logs", date_folder, subj_folder)
+        os.makedirs(local_dir, exist_ok=True)
+
+        csv_filename = f"{date_folder}_{subj_folder}_Attendance.csv"
+        local_csv_path = os.path.join(local_dir, csv_filename)
+        local_rel_path = f"attendance_logs/{date_folder}/{subj_folder}/{csv_filename}"
+        sd_csv_path = f"/attendance_logs/{date_folder}/{subj_folder}/{csv_filename}"
+
+        rows = conn.execute("""
+            SELECT student_id, full_name, subject_code, subject, status, date_str, time_str
+            FROM attendance_logs
+            WHERE date_str = ? AND LOWER(subject) = LOWER(?)
+            ORDER BY id ASC
+        """, (date_str, s_name)).fetchall()
+
+        with open(local_csv_path, mode="w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
+            writer.writerow(["Student ID", "Full Name", "Subject Code", "Subject Name", "Status", "Date", "Time"])
+            for r in rows:
+                writer.writerow([
+                    f" {r['student_id']} ",
+                    f" {r['full_name']} ",
+                    f" {r['subject_code']} ",
+                    f" {r['subject']} ",
+                    f" {r['status']} ",
+                    f" {r['date_str']} ",
+                    f" {r['time_str']} ",
+                ])
+
+        queue_sd_sync(conn, "DOWNLOAD_FILE", sd_csv_path, local_rel_path=local_rel_path)
+        generated_rel_paths.append(local_rel_path)
+
+    return generated_rel_paths
+
+
+def rebuild_all_daily_csvs(conn):
+    """Rebuilds all local daily CSVs from SQLite so SD reconciliation has complete files."""
+    pairs = conn.execute("SELECT DISTINCT date_str, subject_code, subject FROM attendance_logs").fetchall()
+    all_paths = []
+    for p in pairs:
+        all_paths.extend(sync_daily_csv_both_ends(conn, p["date_str"], p["subject_code"], p["subject"]))
+    return all_paths
 
 
 def auto_mark_ended_classes():
-    """
-    Marks unregistered enrolled students as ABSENT once a scheduled class end_time has passed,
-    including prior days (up to 30 days back) when the server was offline, respecting each
-    student's enrollment date. Updates daily CSVs locally and in the ESP32 SD sync queue.
-    """
+    """Marks enrolled students ABSENT for ended scheduled classes today and across recent past days."""
     now = datetime.now()
-    today_date = now.date()
-    now_mins = now.hour * 60 + now.minute
+    today_str = now.strftime("%Y-%m-%d")
+    current_time = now.strftime("%H:%M")
 
     conn = get_db()
-    students = conn.execute("SELECT student_id, full_name, created_at FROM students").fetchall()
     all_schedules = conn.execute("SELECT * FROM schedules").fetchall()
-    if not students or not all_schedules:
+    enrolled_rows = conn.execute("""
+        SELECT ss.student_id, s.full_name, ss.subject
+        FROM student_subjects ss
+        JOIN students s ON s.student_id = ss.student_id
+    """).fetchall()
+
+    if not all_schedules or not enrolled_rows:
         conn.close()
         return
 
-    student_records = [
-        {
-            "student_id": s["student_id"],
-            "full_name": s["full_name"],
-            "enrolled_date": _parse_student_enrolled_date(s["created_at"], today_date),
-        }
-        for s in students
-    ]
+    # Map lowercase subject -> list of enrolled (student_id, full_name)
+    enrolled_by_subject = {}
+    for er in enrolled_rows:
+        key = er["subject"].strip().lower()
+        enrolled_by_subject.setdefault(key, []).append((er["student_id"], er["full_name"]))
 
-    earliest_enrolled = min(s["enrolled_date"] for s in student_records)
-    lookback_start = max(earliest_enrolled, today_date - timedelta(days=30))
+    updated_pairs = set()
 
-    schedules_by_day = {}
-    for sched in all_schedules:
-        schedules_by_day.setdefault(sched["day_of_week"], []).append(sched)
+    # Check today + up to 14 prior days in case server was offline when classes ended
+    for offset in range(0, 15):
+        check_dt = now - timedelta(days=offset)
+        date_str = check_dt.strftime("%Y-%m-%d")
+        day_name = check_dt.strftime("%A")
 
-    changed_csvs = set()
-    cursor_date = lookback_start
-    while cursor_date <= today_date:
-        day_name = cursor_date.strftime("%A")
-        date_str = cursor_date.strftime("%Y-%m-%d")
-        is_today = cursor_date == today_date
-
-        for sched in schedules_by_day.get(day_name, []):
-            end_mins = time_to_minutes(sched["end_time"])
-            if is_today and now_mins < end_mins:
+        for sched in all_schedules:
+            if sched["day_of_week"] != day_name:
+                continue
+            if date_str == today_str and current_time <= sched["end_time"]:
                 continue
 
-            for stu in student_records:
-                if cursor_date < stu["enrolled_date"]:
-                    continue
+            subj_key = sched["subject"].strip().lower()
+            stu_list = enrolled_by_subject.get(subj_key, [])
+            if not stu_list:
+                continue
 
+            end_12h = datetime.strptime(sched["end_time"], "%H:%M").strftime("%I:%M:%S %p")
+
+            for stu_id, stu_name in stu_list:
                 exists = conn.execute(
-                    "SELECT 1 FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
-                    (stu["student_id"], sched["subject"], date_str),
+                    "SELECT 1 FROM attendance_logs WHERE student_id = ? AND LOWER(subject) = ? AND date_str = ?",
+                    (stu_id, subj_key, date_str),
                 ).fetchone()
+
                 if not exists:
                     conn.execute("""
                         INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
                         VALUES (?, ?, ?, ?, 'ABSENT', ?, ?, '')
-                    """, (stu["student_id"], stu["full_name"], sched["subject_code"], sched["subject"], date_str, sched["end_time"]))
-                    changed_csvs.add((date_str, sched["subject_code"], sched["subject"]))
+                    """, (stu_id, stu_name, sched["subject_code"] or "", sched["subject"], date_str, end_12h))
+                    updated_pairs.add((date_str, sched["subject_code"] or "", sched["subject"]))
 
-        cursor_date += timedelta(days=1)
-
-    for d_str, subj_code, subj_name in changed_csvs:
-        sync_daily_csv_both_ends(conn, d_str, subject_code=subj_code, subject_name=subj_name)
+    for d_str, s_code, s_name in updated_pairs:
+        sync_daily_csv_both_ends(conn, d_str, subject_code=s_code, subject_name=s_name)
 
     conn.commit()
     conn.close()
