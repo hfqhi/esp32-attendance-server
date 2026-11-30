@@ -60,6 +60,11 @@ def reset_steady_state():
     recognition_state["last_center"] = None
 
 
+def reset_scanner_cache():
+    recognition_state["unknown_streak"] = 0
+    reset_steady_state()
+
+
 def sanitize_slug(text, fallback="General"):
     clean = "_".join(str(text).strip().split())
     clean = "".join(c for c in clean if c.isalnum() or c in ("-", "_"))

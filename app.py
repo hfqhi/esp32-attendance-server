@@ -22,6 +22,7 @@ from database import (
 from face_engine import (
     extract_face_feature,
     identify_offline_face,
+    reset_scanner_cache,
     sanitize_slug,
     save_proof_snapshot,
     save_reference_portrait,
@@ -30,6 +31,7 @@ from face_engine import (
 
 app = Flask(__name__)
 init_db()
+auto_mark_ended_classes()
 
 esp32_node = {
     "ip": None,
@@ -90,6 +92,13 @@ def build_lcd_class_status():
     return f"{code_label}: {att_status}"
 
 
+def make_safe_embedding_filename(student_id):
+    safe_id = "".join(c for c in str(student_id).strip() if c.isalnum() or c in ("-", "_"))
+    if not any(c.isalnum() for c in safe_id):
+        return ""
+    return f"{safe_id}.npy"
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -100,6 +109,12 @@ def serve_proof_image(filename):
     return send_from_directory("captured_proofs", filename)
 
 
+@app.route("/api/reset_scanner", methods=["POST"])
+def reset_scanner():
+    reset_scanner_cache()
+    return jsonify({"success": True})
+
+
 # --- ESP32-CAM DEVICE, LCD/BUZZER TELEMETRY & 1:1 MICROSD SYNC ---
 @app.route("/api/esp32/register", methods=["POST"])
 def register_esp32():
@@ -107,6 +122,8 @@ def register_esp32():
     ip_addr = data.get("ip") or request.remote_addr
     esp32_node["ip"] = ip_addr
     esp32_node["last_seen"] = time.time()
+
+    auto_mark_ended_classes()
 
     conn = get_db()
     pending_count = conn.execute("SELECT COUNT(*) FROM sd_sync_queue").fetchone()[0]
@@ -157,6 +174,8 @@ def get_reconcile_manifest():
       - /attendance_logs/<Date>/<SubjectCode>/<Date>_<SubjectCode>_attendance.csv
     """
     esp32_node["last_seen"] = time.time()
+    auto_mark_ended_classes()
+
     conn = get_db()
     csv_rels = rebuild_all_daily_csvs(conn)
     log_rows = conn.execute("SELECT proof_image FROM attendance_logs WHERE proof_image != ''").fetchall()
@@ -273,6 +292,7 @@ def ack_esp32_sync_task():
 def sync_offline_capture():
     """Processes buffered offline captures from ESP32-CAM and updates both local DB & SD card."""
     esp32_node["last_seen"] = time.time()
+    auto_mark_ended_classes()
     raw_bytes = request.data
 
     student, raw_frame = identify_offline_face(raw_bytes)
@@ -288,6 +308,7 @@ def sync_offline_capture():
     now_dt = datetime.now()
     date_str = now_dt.strftime("%Y-%m-%d")
     time_str = now_dt.strftime("%I:%M:%S %p")
+    display_subj = subject_code or subject
 
     conn = get_db()
     existing = conn.execute(
@@ -324,6 +345,7 @@ def sync_offline_capture():
             queue_sd_sync(conn, "DOWNLOAD_FILE", sd_target, local_rel_path=f"captured_proofs/{proof_rel}")
         sync_daily_csv_both_ends(conn, date_str, subject_code=subject_code, subject_name=subject)
         conn.commit()
+        publish_scan_telemetry("LOGGED", student["full_name"], display_subj, att_status)
     except sqlite3.IntegrityError:
         pass
     finally:
@@ -391,6 +413,10 @@ def enroll_student():
     if not student_id or not full_name or not image_data:
         return jsonify({"success": False, "message": "Student ID, Name, and Photo are required."}), 400
 
+    emb_filename = make_safe_embedding_filename(student_id)
+    if not emb_filename:
+        return jsonify({"success": False, "message": "Student ID must include letters or numbers."}), 400
+
     conn = get_db()
     if conn.execute("SELECT 1 FROM students WHERE LOWER(student_id) = LOWER(?)", (student_id,)).fetchone():
         conn.close()
@@ -405,8 +431,6 @@ def enroll_student():
     if err:
         return jsonify({"success": False, "message": err}), 400
 
-    safe_id = "".join(c for c in student_id if c.isalnum() or c in ("-", "_"))
-    emb_filename = f"{safe_id}.npy"
     np.save(os.path.join("enrolled_faces", emb_filename), feature)
     portrait_fname = save_reference_portrait(image_data, student_id, full_name)
 
@@ -442,6 +466,10 @@ def update_student(original_id):
     if not new_id or not full_name:
         return jsonify({"success": False, "message": "Student ID and Full Name are required."}), 400
 
+    new_emb_filename = make_safe_embedding_filename(new_id)
+    if not new_emb_filename:
+        return jsonify({"success": False, "message": "Student ID must include letters or numbers."}), 400
+
     conn = get_db()
     current_row = conn.execute("SELECT * FROM students WHERE student_id = ?", (original_id,)).fetchone()
     if not current_row:
@@ -466,8 +494,7 @@ def update_student(original_id):
             conn.close()
             return jsonify({"success": False, "message": err}), 400
 
-        safe_id = "".join(c for c in new_id if c.isalnum() or c in ("-", "_"))
-        emb_filename = f"{safe_id}.npy"
+        emb_filename = new_emb_filename
         new_emb_path = os.path.join("enrolled_faces", emb_filename)
         if old_emb_path != new_emb_path and os.path.exists(old_emb_path):
             os.remove(old_emb_path)
@@ -487,8 +514,7 @@ def update_student(original_id):
                 local_rel_path=f"enrolled_faces/{portrait_fname}",
             )
     elif new_id != original_id or full_name != current_row["full_name"]:
-        safe_id = "".join(c for c in new_id if c.isalnum() or c in ("-", "_"))
-        emb_filename = f"{safe_id}.npy"
+        emb_filename = new_emb_filename
         new_emb_path = os.path.join("enrolled_faces", emb_filename)
         if os.path.exists(old_emb_path) and old_emb_path != new_emb_path:
             os.rename(old_emb_path, new_emb_path)
@@ -601,6 +627,7 @@ def add_schedule():
     )
     conn.commit()
     conn.close()
+    auto_mark_ended_classes()
     return jsonify({"success": True, "message": f"Added {subject_code} ({day_of_week})."})
 
 
@@ -640,6 +667,7 @@ def update_schedule(sched_id):
 
     conn.commit()
     conn.close()
+    auto_mark_ended_classes()
     return jsonify({"success": True, "message": f"Updated {subject_code} ({day_of_week})."})
 
 
