@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
+#include <Preferences.h>
 #include "FS.h"
 #include "SD_MMC.h"
 #include "time.h"
@@ -62,6 +63,7 @@ const int   DAYLIGHT_OFF  = 0;
 WebServer camHttpServer(80);
 WiFiServer streamServer(81);
 WiFiClient streamClient;
+Preferences rtcPrefs;
 
 uint8_t lcdI2CAddr = 0;
 bool lcdAvailable = false;
@@ -76,6 +78,8 @@ unsigned long lastLcdClockMs = 0;
 unsigned long lastAutonomousScanMs = 0;
 unsigned long lastOfflineCheckMs = 0;
 unsigned long lastOfflineSaveMs = 0;
+unsigned long lastNvsTimeSaveMs = 0;
+unsigned long lastStreamFrameOkMs = 0;
 bool ntpInitialized = false;
 
 const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 120;
@@ -83,9 +87,9 @@ const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1200;
 const unsigned long SYNC_INTERVAL_MS = 2200;
 const unsigned long RECONCILE_INTERVAL_MS = 20000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
-const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 650;
-const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1400;
-const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 6500;
+const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 550;
+const unsigned long OFFLINE_CHECK_INTERVAL_MS = 900;
+const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 5000;
 const int MAX_OFFLINE_BUFFER_FILES = 60;
 
 // LCD & Buzzer Live State
@@ -100,6 +104,7 @@ unsigned long lastAlignHintMs = 0;
 String latestTelemetryPrompt = "";
 unsigned long latestTelemetryPromptMs = 0;
 uint8_t lcdPromptPhase = 0;
+int buzzerRemainingBeeps = 0;
 unsigned long buzzerOnMs = 0;
 unsigned long buzzerOffMs = 0;
 unsigned long buzzerNextToggleMs = 0;
@@ -179,8 +184,20 @@ void lcdBeginHardware(uint8_t addr) {
   }
 }
 
+String sanitizeLcdAscii(const String& text) {
+  String clean = "";
+  clean.reserve(text.length());
+  for (size_t i = 0; i < text.length(); i++) {
+    uint8_t c = (uint8_t)text[i];
+    if (c >= 0x20 && c <= 0x7E) {
+      clean += (char)c;
+    }
+  }
+  return clean;
+}
+
 String fitLcd16(const String& text) {
-  String out = text;
+  String out = sanitizeLcdAscii(text);
   if (out.length() > 16) {
     out = out.substring(0, 16);
   }
@@ -334,6 +351,8 @@ void serviceBuzzer() {
 void showLcdScanAlert(const String& row1, const String& row2, unsigned long holdMs = 3500) {
   lcdAlertActive = true;
   lcdAlertUntilMs = millis() + holdMs;
+  latestTelemetryPrompt = "";
+  lastAlignHint = "";
   writeLcdLines(row1, row2);
 }
 
@@ -341,9 +360,11 @@ void showLcdAlignmentGuidance(const String& guidance) {
   if (guidance.length() == 0) return;
   unsigned long now = millis();
   if (lcdAlertActive && (long)(now - lcdAlertUntilMs) < 0) return;
-  if (guidance == lastAlignHint && (now - lastAlignHintMs) < 1200) return;
+  if (guidance == lastAlignHint && (now - lastAlignHintMs) < 450) return;
   lastAlignHint = guidance;
   lastAlignHintMs = now;
+  latestTelemetryPrompt = guidance;
+  latestTelemetryPromptMs = now;
   writeLcdLines("Scan Face Here", guidance);
 }
 
@@ -386,11 +407,38 @@ void handleScanFeedback(const String& status, const String& studentName, const S
 }
 
 // ==========================================
-// 5. CLOCK, SERVER RTC SYNC & SD HELPERS
+// 5. CLOCK, NVS BACKUP, SERVER RTC SYNC & SD HELPERS
 // ==========================================
 void keepFlashGroundedOff() {
   pinMode(FLASH_LED_PIN, OUTPUT);
   digitalWrite(FLASH_LED_PIN, LOW);
+}
+
+void persistEpochToNvs(time_t epoch, bool forceImmediate = false) {
+  if (epoch <= 1700000000) return;
+  unsigned long nowMs = millis();
+  if (!forceImmediate && (nowMs - lastNvsTimeSaveMs) < 60000) return;
+  lastNvsTimeSaveMs = nowMs;
+  if (rtcPrefs.begin("cpe3b_rtc", false)) {
+    rtcPrefs.putULong("last_epoch", (uint32_t)epoch);
+    rtcPrefs.end();
+  }
+}
+
+void restoreClockFromNvsIfUnset() {
+  setenv("TZ", "CST-8", 1);
+  tzset();
+  time_t nowEpoch = time(nullptr);
+  if (nowEpoch > 1700000000) return;
+
+  if (rtcPrefs.begin("cpe3b_rtc", true)) {
+    uint32_t savedEpoch = rtcPrefs.getULong("last_epoch", 0);
+    rtcPrefs.end();
+    if (savedEpoch > 1700000000) {
+      struct timeval tv = { .tv_sec = (time_t)savedEpoch, .tv_usec = 0 };
+      settimeofday(&tv, nullptr);
+    }
+  }
 }
 
 void syncClockFromServerTime(const char* serverTimeStr) {
@@ -412,6 +460,7 @@ void syncClockFromServerTime(const char* serverTimeStr) {
     if (epoch > 1700000000) {
       struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
       settimeofday(&tv, nullptr);
+      persistEpochToNvs(epoch, true);
     }
   }
 }
@@ -419,6 +468,9 @@ void syncClockFromServerTime(const char* serverTimeStr) {
 void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2Out) {
   struct tm tinfo;
   if (getLocalTime(&tinfo, 15)) {
+    time_t nowEpoch = time(nullptr);
+    persistEpochToNvs(nowEpoch, false);
+
     char dIso[16], tFile[16], dayShort[8], monShort[8], dayNum[4], time12[12];
     strftime(dIso, sizeof(dIso), "%Y-%m-%d", &tinfo);
     strftime(tFile, sizeof(tFile), "%I-%M-%S%p", &tinfo);
@@ -439,7 +491,7 @@ void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2
     snprintf(idxBuf, sizeof(idxBuf), "SEQ-%04lu", (unsigned long)bufferCounter++);
     dateIsoOut = "0000-00-00";
     timeFileOut = String(idxBuf);
-    lcdLine2Out = "Offline Mode";
+    lcdLine2Out = "SD Buffer Ready";
   }
 }
 
@@ -454,7 +506,7 @@ void refreshIdleLcdDisplay() {
   }
 
   unsigned long now = millis();
-  if (latestTelemetryPrompt.length() > 0 && (now - latestTelemetryPromptMs) < 1800) {
+  if (latestTelemetryPrompt.length() > 0 && (now - latestTelemetryPromptMs) < 1600) {
     writeLcdLines("Scan Face Here", latestTelemetryPrompt);
     return;
   }
@@ -464,16 +516,17 @@ void refreshIdleLcdDisplay() {
   lcdPromptPhase = (lcdPromptPhase + 1) % 3;
 
   if (!serverReachable) {
-    if (lcdPromptPhase == 1) {
-      writeLcdLines("Scan Face Here", "Offline Save SD");
+    if (lcdPromptPhase == 2) {
+      writeLcdLines("Ready to Scan", "Offline Save SD");
     } else {
       writeLcdLines("Offline Scanner", lcdLine2);
     }
     return;
   }
 
-  if (lcdPromptPhase == 1) {
-    writeLcdLines("Scan Face Here", "Look at Camera");
+  if (lcdPromptPhase == 2) {
+    String subPrompt = (currentClassStatus == "No Active Class") ? "Look at Camera" : currentClassStatus;
+    writeLcdLines("Ready to Scan", subPrompt);
   } else {
     writeLcdLines(currentClassStatus, lcdLine2);
   }
@@ -482,6 +535,17 @@ void refreshIdleLcdDisplay() {
 void ensureDir(const String& path) {
   if (!SD_MMC.exists(path)) {
     SD_MMC.mkdir(path);
+  }
+}
+
+void ensureParentDirs(const String& filePath) {
+  int slashIdx = 1;
+  while ((slashIdx = filePath.indexOf('/', slashIdx)) != -1) {
+    String subDir = filePath.substring(0, slashIdx);
+    if (subDir.length() > 0 && !SD_MMC.exists(subDir)) {
+      SD_MMC.mkdir(subDir);
+    }
+    slashIdx++;
   }
 }
 
@@ -504,7 +568,7 @@ String urlEncodeParam(const String& str) {
 // ==========================================
 // 6. SCENE ACTIVITY GATE (OFFLINE BUFFERING)
 // ==========================================
-bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 16, float minSizeRatio = 0.09f) {
+bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 20, float minSizeRatio = 0.085f) {
   if (!fb || fb->len < 2048) return false;
 
   long lenDiff = abs((long)fb->len - (long)prevFrameLen);
@@ -520,7 +584,7 @@ bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 16, float minSizeRati
     size_t idx = 256 + i * step;
     if (idx >= fb->len) idx = fb->len - 1;
     currSample[i] = fb->buf[idx];
-    if (abs((int)currSample[i] - (int)prevSample[i]) > 22) {
+    if (abs((int)currSample[i] - (int)prevSample[i]) > 28) {
       diffCount++;
     }
     prevSample[i] = currSample[i];
@@ -530,14 +594,6 @@ bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 16, float minSizeRati
 
   if (firstRun) return false;
   return sizeChanged || (diffCount >= minDiffPixels);
-}
-    prevSample[i] = currSample[i];
-  }
-  bool firstRun = (prevFrameLen == 0);
-  prevFrameLen = fb->len;
-
-  if (firstRun) return false;
-  return sizeChanged && (diffCount >= minDiffPixels);
 }
 
 // ==========================================
@@ -672,6 +728,7 @@ void bufferFrameOnlyWhenOffline(camera_fb_t* fb, const String& dateIso, const St
     img.flush();
     img.close();
     lastOfflineSaveMs = millis();
+    prevFrameLen = fb->len;
     showLcdScanAlert("OFFLINE SAVED", timeFile, 2400);
     triggerBuzzerPattern(1, 130, 0);
   }
@@ -683,10 +740,18 @@ void flushAndDeleteOfflineBufferToServer() {
   File root = SD_MMC.open("/offline_buffer");
   if (!root || !root.isDirectory()) return;
 
+  int syncedCount = 0;
+  bool announcedSync = false;
+
   File entry = root.openNextFile();
   while (entry) {
     serviceBuzzer();
     if (!entry.isDirectory()) {
+      if (!announcedSync) {
+        announcedSync = true;
+        writeLcdLines("SYNCING OFFLINE", "Please Wait...");
+      }
+
       String entryPath = String(entry.path());
       String capDate, capTime;
       parseOfflineBufferTimestamp(entryPath, capDate, capTime);
@@ -713,6 +778,7 @@ void flushAndDeleteOfflineBufferToServer() {
 
         if (code == 200) {
           SD_MMC.remove(entryPath);
+          syncedCount++;
         }
       } else {
         entry.close();
@@ -724,6 +790,10 @@ void flushAndDeleteOfflineBufferToServer() {
     entry = root.openNextFile();
   }
   root.close();
+
+  if (syncedCount > 0) {
+    showLcdScanAlert("SYNCED OFFLINE", String(syncedCount) + " Capture(s)", 2500);
+  }
   keepFlashGroundedOff();
 }
 
@@ -731,7 +801,10 @@ void flushAndDeleteOfflineBufferToServer() {
 // 9. AUTONOMOUS DIRECT SCANNER (WORKS WITHOUT WEB DASHBOARD)
 // ==========================================
 void runAutonomousServerScan() {
-  if (!serverReachable || WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    serverReachable = false;
+    return;
+  }
 
   camera_fb_t* stale = esp_camera_fb_get();
   if (stale) esp_camera_fb_return(stale);
@@ -743,14 +816,22 @@ void runAutonomousServerScan() {
   http.begin(String(SERVER_BASE) + "/api/verify_frame");
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("X-Camera-Source", "esp32");
-  http.setTimeout(1500);
+  http.setConnectTimeout(serverReachable ? 700 : 350);
+  http.setTimeout(serverReachable ? 1500 : 500);
 
   int code = http.POST(fb->buf, fb->len);
-  esp_camera_fb_return(fb);
+  String payload = (code == 200) ? http.getString() : "";
+  http.end();
 
   if (code == 200) {
+    bool wasOffline = !serverReachable;
+    serverReachable = true;
+    if (wasOffline) {
+      flushAndDeleteOfflineBufferToServer();
+    }
+
     JsonDocument doc;
-    if (!deserializeJson(doc, http.getString())) {
+    if (!deserializeJson(doc, payload)) {
       int scanSeq      = doc["scan_seq"] | -1;
       String status    = doc["status"] | "";
       String stuName   = doc["student_name"] | "";
@@ -777,15 +858,24 @@ void runAutonomousServerScan() {
 
       if (isNewEvent && status != "NO_FACE" && status != "ERROR" && status.length() > 0) {
         handleScanFeedback(status, stuName, subjCode, attStatus);
-      } else if (status == "NO_FACE" && alignHint.length() > 0) {
-        showLcdAlignmentGuidance(alignHint);
+      } else if (status == "NO_FACE") {
+        if (alignHint.length() > 0) {
+          showLcdAlignmentGuidance(alignHint);
+        } else {
+          latestTelemetryPrompt = "";
+        }
       }
     }
   } else {
     serverReachable = false;
+    if (sdAvailable && hasSceneActivity(fb, 20, 0.085f)) {
+      String dateIso, timeFile, lcdLine2;
+      readClockSnapshot(dateIso, timeFile, lcdLine2);
+      bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
+    }
   }
 
-  http.end();
+  esp_camera_fb_return(fb);
   keepFlashGroundedOff();
 }
 
@@ -820,6 +910,8 @@ void pollFastTelemetry() {
         const char* scanPrompt = lastScan["prompt"] | "";
         if (strlen(scanPrompt) > 0) {
           showLcdScannerPrompt(String(scanPrompt));
+        } else {
+          latestTelemetryPrompt = "";
         }
 
         int seq = lastScan["seq"] | 0;
@@ -1027,14 +1119,23 @@ void handleSingleCapture() {
 
 void serviceMjpegStream() {
   if (!streamClient || !streamClient.connected()) {
+    if (streamClient) {
+      streamClient.stop();
+    }
     streamClient = streamServer.available();
     if (streamClient) {
       streamClient.setNoDelay(true);
+      streamClient.setTimeout(400);
+      while (streamClient.available()) {
+        streamClient.read();
+      }
       streamClient.println("HTTP/1.1 200 OK");
       streamClient.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
       streamClient.println("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
+      streamClient.println("Connection: close");
       streamClient.println("Access-Control-Allow-Origin: *");
       streamClient.println();
+      lastStreamFrameOkMs = millis();
     }
   }
 
@@ -1045,8 +1146,10 @@ void serviceMjpegStream() {
       size_t written = streamClient.write(fb->buf, fb->len);
       streamClient.print("\r\n");
       esp_camera_fb_return(fb);
-      if (written == 0) {
+      if (written == 0 || (millis() - lastStreamFrameOkMs) > 2500) {
         streamClient.stop();
+      } else {
+        lastStreamFrameOkMs = millis();
       }
     }
   }
@@ -1057,6 +1160,7 @@ void serviceMjpegStream() {
 // ==========================================
 void setup() {
   keepFlashGroundedOff();
+  restoreClockFromNvsIfUnset();
 
   // TX-only on GPIO 1 (RX = -1) so UART0 never hijacks GPIO 3 (I2C SCL)
   Serial.begin(115200, SERIAL_8N1, -1, 1);
@@ -1141,7 +1245,7 @@ void loop() {
 
     isStreamingLive = (streamClient && streamClient.connected());
 
-    // Zero-delay telemetry poll (40ms when server is online, backed off when offline)
+    // Zero-delay telemetry poll when web dashboard is streaming
     unsigned long telemInterval = serverReachable ? TELEMETRY_INTERVAL_ONLINE_MS : TELEMETRY_INTERVAL_OFFLINE_MS;
     if (millis() - lastTelemetryMs >= telemInterval) {
       lastTelemetryMs = millis();
@@ -1156,7 +1260,7 @@ void loop() {
     }
 
     // Autonomous scanner runs directly on ESP32-CAM even when the web dashboard is closed
-    if (!isStreamingLive && serverReachable && (millis() - lastAutonomousScanMs >= AUTONOMOUS_SCAN_INTERVAL_MS)) {
+    if (!isStreamingLive && (millis() - lastAutonomousScanMs >= AUTONOMOUS_SCAN_INTERVAL_MS)) {
       lastAutonomousScanMs = millis();
       runAutonomousServerScan();
     }
@@ -1181,7 +1285,7 @@ void loop() {
     lastOfflineCheckMs = millis();
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
-      if (hasSceneActivity(fb, 16, 0.09f)) {
+      if (hasSceneActivity(fb, 20, 0.085f)) {
         String dateIso, timeFile, lcdLine2;
         readClockSnapshot(dateIso, timeFile, lcdLine2);
         bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
