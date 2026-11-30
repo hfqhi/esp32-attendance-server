@@ -1,7 +1,7 @@
 import csv
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 DB_PATH = "attendance.db"
 
@@ -174,7 +174,12 @@ def rebuild_all_daily_csvs(conn):
 
 
 def time_to_minutes(t_str):
-    h, m = map(int, t_str.split(":"))
+    parts = str(t_str).strip().split(":")
+    if len(parts) != 2:
+        raise ValueError("Invalid time format")
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError("Time out of range")
     return h * 60 + m
 
 
@@ -184,8 +189,12 @@ def validate_schedule_input(conn, day_of_week, subject_code, subject, start_time
     if not subject_code or not subject or not start_time or not end_time:
         return "Day, Subject Code, Subject Name, Start Time, and End Time are required."
 
-    new_start = time_to_minutes(start_time)
-    new_end = time_to_minutes(end_time)
+    try:
+        new_start = time_to_minutes(start_time)
+        new_end = time_to_minutes(end_time)
+    except ValueError:
+        return "Start Time and End Time must be valid 24-hour times (HH:MM)."
+
     if new_end <= new_start:
         return "End Time must be later than Start Time."
 
@@ -228,39 +237,81 @@ def get_active_schedule():
     return None, None, None
 
 
+def _parse_student_enrolled_date(created_at_str, fallback_date):
+    raw = str(created_at_str or "").strip()
+    if len(raw) >= 10:
+        try:
+            return datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    return fallback_date
+
+
 def auto_mark_ended_classes():
-    """Marks unregistered enrolled students as ABSENT once today's class end_time passes, updating daily CSVs."""
+    """
+    Marks unregistered enrolled students as ABSENT once a scheduled class end_time has passed,
+    including prior days (up to 30 days back) when the server was offline, respecting each
+    student's enrollment date. Updates daily CSVs locally and in the ESP32 SD sync queue.
+    """
     now = datetime.now()
-    current_day = now.strftime("%A")
+    today_date = now.date()
     today_str = now.strftime("%Y-%m-%d")
     now_mins = now.hour * 60 + now.minute
 
     conn = get_db()
-    students = conn.execute("SELECT student_id, full_name FROM students").fetchall()
-    if not students:
+    students = conn.execute("SELECT student_id, full_name, created_at FROM students").fetchall()
+    all_schedules = conn.execute("SELECT * FROM schedules").fetchall()
+    if not students or not all_schedules:
         conn.close()
         return
 
-    schedules = conn.execute("SELECT * FROM schedules WHERE day_of_week = ?", (current_day,)).fetchall()
-    changed_subjects = set()
+    student_records = [
+        {
+            "student_id": s["student_id"],
+            "full_name": s["full_name"],
+            "enrolled_date": _parse_student_enrolled_date(s["created_at"], today_date),
+        }
+        for s in students
+    ]
 
-    for sched in schedules:
-        end_mins = time_to_minutes(sched["end_time"])
-        if now_mins > end_mins:
-            for stu in students:
+    earliest_enrolled = min(s["enrolled_date"] for s in student_records)
+    lookback_start = max(earliest_enrolled, today_date - timedelta(days=30))
+
+    schedules_by_day = {}
+    for sched in all_schedules:
+        schedules_by_day.setdefault(sched["day_of_week"], []).append(sched)
+
+    changed_csvs = set()
+    cursor_date = lookback_start
+    while cursor_date <= today_date:
+        day_name = cursor_date.strftime("%A")
+        date_str = cursor_date.strftime("%Y-%m-%d")
+        is_today = cursor_date == today_date
+
+        for sched in schedules_by_day.get(day_name, []):
+            end_mins = time_to_minutes(sched["end_time"])
+            if is_today and now_mins <= end_mins:
+                continue
+
+            for stu in student_records:
+                if cursor_date < stu["enrolled_date"]:
+                    continue
+
                 exists = conn.execute(
                     "SELECT 1 FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
-                    (stu["student_id"], sched["subject"], today_str),
+                    (stu["student_id"], sched["subject"], date_str),
                 ).fetchone()
                 if not exists:
                     conn.execute("""
                         INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
                         VALUES (?, ?, ?, ?, 'ABSENT', ?, ?, '')
-                    """, (stu["student_id"], stu["full_name"], sched["subject_code"], sched["subject"], today_str, sched["end_time"]))
-                    changed_subjects.add((sched["subject_code"], sched["subject"]))
+                    """, (stu["student_id"], stu["full_name"], sched["subject_code"], sched["subject"], date_str, sched["end_time"]))
+                    changed_csvs.add((date_str, sched["subject_code"], sched["subject"]))
 
-    for subj_code, subj_name in changed_subjects:
-        sync_daily_csv_both_ends(conn, today_str, subject_code=subj_code, subject_name=subj_name)
+        cursor_date += timedelta(days=1)
+
+    for d_str, subj_code, subj_name in changed_csvs:
+        sync_daily_csv_both_ends(conn, d_str, subject_code=subj_code, subject_name=subj_name)
 
     conn.commit()
     conn.close()
