@@ -73,8 +73,8 @@ unsigned long lastLcdClockMs = 0;
 unsigned long lastOfflineCheckMs = 0;
 unsigned long lastOfflineSaveMs = 0;
 
-const unsigned long SYNC_INTERVAL_MS = 1800;
-const unsigned long RECONCILE_INTERVAL_MS = 15000;
+const unsigned long SYNC_INTERVAL_MS = 2200;
+const unsigned long RECONCILE_INTERVAL_MS = 20000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
 const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1500;
 const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 6000;
@@ -361,7 +361,7 @@ void keepFlashGroundedOff() {
 
 void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2Out) {
   struct tm tinfo;
-  if (getLocalTime(&tinfo, 35)) {
+  if (getLocalTime(&tinfo, 15)) {
     char dIso[16], tFile[16], dayShort[8], monShort[8], dayNum[4], time12[12];
     strftime(dIso, sizeof(dIso), "%Y-%m-%d", &tinfo);
     strftime(tFile, sizeof(tFile), "%I-%M-%S%p", &tinfo);
@@ -468,7 +468,7 @@ bool hasSignificantOfflineMotion(camera_fb_t* fb) {
 }
 
 // ==========================================
-// 7. CAMERA & MICROSD INITIALIZATION
+// 7. CAMERA & MICROSD INITIALIZATION (LOW-LATENCY)
 // ==========================================
 bool initCamera() {
   camera_config_t config;
@@ -495,15 +495,16 @@ bool initCamera() {
 
   bool hasPsram = psramFound();
   if (hasPsram) {
-    config.frame_size   = FRAMESIZE_SVGA;
-    config.jpeg_quality = 10;
+    // Low-latency VGA (640x480) with GRAB_LATEST so DMA never queues stale frames
+    config.frame_size   = FRAMESIZE_VGA;
+    config.jpeg_quality = 14;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.fb_count     = 2;
     config.grab_mode    = CAMERA_GRAB_LATEST;
   } else {
-    Serial.println("[CAM] PSRAM not detected — using DRAM VGA buffer.");
-    config.frame_size   = FRAMESIZE_VGA;
-    config.jpeg_quality = 12;
+    Serial.println("[CAM] PSRAM not detected — using DRAM CIF buffer.");
+    config.frame_size   = FRAMESIZE_CIF;
+    config.jpeg_quality = 14;
     config.fb_location  = CAMERA_FB_IN_DRAM;
     config.fb_count     = 1;
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
@@ -511,8 +512,8 @@ bool initCamera() {
 
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK && !hasPsram) {
-    config.frame_size   = FRAMESIZE_CIF;
-    config.jpeg_quality = 12;
+    config.frame_size   = FRAMESIZE_QVGA;
+    config.jpeg_quality = 14;
     err = esp_camera_init(&config);
   }
 
@@ -527,7 +528,7 @@ bool initCamera() {
       s->set_saturation(s, -2);
     }
     if (hasPsram) {
-      s->set_framesize(s, FRAMESIZE_VGA);
+      s->set_framesize(s, FRAMESIZE_CIF);
     }
     s->set_hmirror(s, 0);
     s->set_vflip(s, 0);
@@ -536,7 +537,7 @@ bool initCamera() {
   for (int i = 0; i < 6; i++) {
     camera_fb_t* warmup = esp_camera_fb_get();
     if (warmup) esp_camera_fb_return(warmup);
-    delay(35);
+    delay(25);
   }
 
   return true;
@@ -563,6 +564,22 @@ bool initMicroSD() {
 // ==========================================
 // 8. OFFLINE BUFFERING & AUTOMATIC CLEANUP
 // ==========================================
+void parseOfflineBufferTimestamp(const String& entryPath, String& dateOut, String& timeOut) {
+  dateOut = "";
+  timeOut = "";
+  int slashIdx = entryPath.lastIndexOf('/');
+  String fname = (slashIdx >= 0) ? entryPath.substring(slashIdx + 1) : entryPath;
+  if (!fname.startsWith("BUF_")) return;
+
+  int dotIdx = fname.lastIndexOf('.');
+  String stem = (dotIdx > 4) ? fname.substring(4, dotIdx) : fname.substring(4);
+  int sepIdx = stem.indexOf('_');
+  if (sepIdx > 0) {
+    dateOut = stem.substring(0, sepIdx);
+    timeOut = stem.substring(sepIdx + 1);
+  }
+}
+
 void bufferFrameOnlyWhenOffline(camera_fb_t* fb, const String& dateIso, const String& timeFile) {
   if (!sdAvailable || !fb) return;
   if (millis() - lastOfflineSaveMs < OFFLINE_SAVE_COOLDOWN_MS) return;
@@ -598,6 +615,9 @@ void flushAndDeleteOfflineBufferToServer() {
   while (entry) {
     if (!entry.isDirectory()) {
       String entryPath = String(entry.path());
+      String capDate, capTime;
+      parseOfflineBufferTimestamp(entryPath, capDate, capTime);
+
       size_t fsize = entry.size();
       uint8_t* buf = (uint8_t*)ps_malloc(fsize);
       if (!buf) buf = (uint8_t*)malloc(fsize);
@@ -610,7 +630,9 @@ void flushAndDeleteOfflineBufferToServer() {
         http.begin(String(SERVER_BASE) + "/api/esp32/sync_offline");
         http.addHeader("Content-Type", "image/jpeg");
         http.addHeader("X-Camera-Source", "esp32");
-        http.setTimeout(3500);
+        if (capDate.length() > 0) http.addHeader("X-Capture-Date", capDate);
+        if (capTime.length() > 0) http.addHeader("X-Capture-Time", capTime);
+        http.setTimeout(2500);
 
         int code = http.POST(buf, fsize);
         http.end();
@@ -639,7 +661,7 @@ void acknowledgeSyncTask(int taskId) {
   HTTPClient ack;
   ack.begin(String(SERVER_BASE) + "/api/esp32/sync_ack");
   ack.addHeader("Content-Type", "application/json");
-  ack.setTimeout(2000);
+  ack.setTimeout(1200);
   ack.POST("{\"id\":" + String(taskId) + "}");
   ack.end();
 }
@@ -651,7 +673,7 @@ bool downloadFileFromServerToSd(const String& localRelPath, const String& sdPath
   HTTPClient dl;
   String url = String(SERVER_BASE) + "/api/esp32/download_sync_file?path=" + urlEncodeParam(localRelPath);
   dl.begin(url);
-  dl.setTimeout(4500);
+  dl.setTimeout(2500);
 
   int code = dl.GET();
   if (code == 200) {
@@ -681,7 +703,7 @@ void processPendingSdSyncTasks() {
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/sync_tasks");
-  http.setTimeout(2500);
+  http.setTimeout(1200);
 
   if (http.GET() == 200) {
     JsonDocument doc;
@@ -742,7 +764,7 @@ void reconcileFullSdManifest() {
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/reconcile_manifest");
-  http.setTimeout(3500);
+  http.setTimeout(2000);
 
   if (http.GET() == 200) {
     JsonDocument doc;
@@ -776,7 +798,7 @@ bool sendHeartbeatToServer() {
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/register");
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(2000);
+  http.setTimeout(1000);
 
   String body = "{\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   int code = http.POST(body);
@@ -806,12 +828,17 @@ bool sendHeartbeatToServer() {
 // 10. HIGH-SPEED WEB DASHBOARD STREAMING ENDPOINTS
 // ==========================================
 void handleSingleCapture() {
+  // Flush any buffered frame first so capture is strictly real-time
+  camera_fb_t* stale = esp_camera_fb_get();
+  if (stale) esp_camera_fb_return(stale);
+
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     camHttpServer.send(503, "text/plain", "Camera capture failed");
     return;
   }
   camHttpServer.sendHeader("Access-Control-Allow-Origin", "*");
+  camHttpServer.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
   camHttpServer.send_P(200, "image/jpeg", (const char*)fb->buf, fb->len);
   esp_camera_fb_return(fb);
 }
@@ -823,6 +850,7 @@ void serviceMjpegStream() {
       streamClient.setNoDelay(true);
       streamClient.println("HTTP/1.1 200 OK");
       streamClient.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
+      streamClient.println("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
       streamClient.println("Access-Control-Allow-Origin: *");
       streamClient.println();
     }
@@ -832,9 +860,12 @@ void serviceMjpegStream() {
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
       streamClient.printf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", fb->len);
-      streamClient.write(fb->buf, fb->len);
+      size_t written = streamClient.write(fb->buf, fb->len);
       streamClient.print("\r\n");
       esp_camera_fb_return(fb);
+      if (written == 0) {
+        streamClient.stop();
+      }
     }
   }
 }
@@ -922,6 +953,8 @@ void loop() {
     serviceMjpegStream();
     yield();
 
+    bool isStreamingLive = (streamClient && streamClient.connected());
+
     if (millis() - lastSyncMs >= SYNC_INTERVAL_MS) {
       lastSyncMs = millis();
       if (sendHeartbeatToServer()) {
@@ -929,7 +962,8 @@ void loop() {
       }
     }
 
-    if (millis() - lastReconcileMs >= RECONCILE_INTERVAL_MS) {
+    // Defer heavy SD manifest reconciliation when actively streaming live MJPEG to prevent video lag
+    if (!isStreamingLive && (millis() - lastReconcileMs >= RECONCILE_INTERVAL_MS)) {
       lastReconcileMs = millis();
       if (serverReachable) {
         reconcileFullSdManifest();
