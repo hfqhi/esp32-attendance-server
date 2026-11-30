@@ -184,6 +184,7 @@
                 ></video>
                 <img
                   id="kioskEspImg"
+                  crossorigin="anonymous"
                   alt="ESP32-CAM Feed"
                   class="w-full h-full object-contain hidden"
                 />
@@ -367,13 +368,13 @@
               <input
                 id="filterDate"
                 type="date"
-                onchange="refreshLogsDisplay()"
+                onchange="onFilterChange()"
                 class="hidden bg-slate-900 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200"
               />
 
               <select
                 id="filterStudent"
-                onchange="refreshLogsDisplay()"
+                onchange="onFilterChange()"
                 class="bg-slate-900 border border-slate-700/80 text-xs rounded-lg px-3 py-1.5 text-slate-200 max-w-[170px] truncate"
               >
                 <option value="">All Students</option>
@@ -381,7 +382,7 @@
 
               <select
                 id="filterSubject"
-                onchange="refreshLogsDisplay()"
+                onchange="onFilterChange()"
                 class="bg-slate-900 border border-slate-700/80 text-xs rounded-lg px-3 py-1.5 text-slate-200 max-w-[180px] truncate"
               >
                 <option value="">All Subjects</option>
@@ -396,14 +397,6 @@
               >
                 Export CSV
               </a>
-
-              <button
-                type="button"
-                onclick="clearTestLogs()"
-                class="bg-slate-900 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-700/70 text-slate-300 hover:text-rose-300 text-xs font-semibold px-3 py-1.5 rounded-lg transition whitespace-nowrap"
-              >
-                Reset Logs
-              </button>
             </div>
           </div>
 
@@ -554,6 +547,7 @@
               ></video>
               <img
                 id="enrollEspImg"
+                crossorigin="anonymous"
                 alt="ESP32-CAM Preview"
                 class="w-full rounded-lg hidden"
               />
@@ -660,6 +654,7 @@
               <option value="Thursday">Thursday</option>
               <option value="Friday">Friday</option>
               <option value="Saturday">Saturday</option>
+              <option value="Sunday">Sunday</option>
             </select>
             <input
               id="schedCode"
@@ -726,6 +721,7 @@
               <option value="Thursday">Thursday</option>
               <option value="Friday">Friday</option>
               <option value="Saturday">Saturday</option>
+              <option value="Sunday">Sunday</option>
             </select>
           </div>
 
