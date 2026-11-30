@@ -10,6 +10,7 @@ let esp32Status = {
   capture_url: null,
 };
 let isVerifyingFrame = false;
+let isScannerActive = false;
 
 const LCD_THEMES = {
   STANDBY: {
@@ -66,6 +67,10 @@ function updateLcdBanner(statusKey, message) {
   dot.className = `lcd-dot ${theme.dot}`;
   msgEl.textContent = message;
   tagEl.textContent = theme.tag;
+}
+
+function resetBackendScannerCache() {
+  fetch("/api/reset_scanner", { method: "POST" }).catch(() => {});
 }
 
 function updateEsp32CameraStatus(statusObj) {
@@ -208,6 +213,7 @@ async function populateCameraList() {
 
 function onCameraDeviceChange() {
   selectedCameraId = document.getElementById("cameraDeviceSelect").value;
+  resetBackendScannerCache();
   if (
     kioskStream ||
     !document.getElementById("kioskEspImg").classList.contains("hidden")
@@ -259,6 +265,7 @@ function handleCameraError(err, target) {
   }
 
   if (target === "kiosk") {
+    isScannerActive = false;
     updateLcdBanner("ERROR", msg);
   } else {
     const fb = document.getElementById("enrollFeedback");
@@ -269,6 +276,7 @@ function handleCameraError(err, target) {
 
 function toggleScanner() {
   const isRunning = Boolean(
+    isScannerActive ||
     kioskStream ||
     !document.getElementById("kioskEspImg").classList.contains("hidden"),
   );
@@ -286,11 +294,15 @@ async function startKioskStream() {
   const faceGuide = document.getElementById("faceGuide");
   const btn = document.getElementById("toggleScanBtn");
 
+  resetBackendScannerCache();
+
   if (selectedCameraId === "esp32") {
     if (!esp32Status.online || !esp32Status.stream_url) {
+      isScannerActive = false;
       updateLcdBanner("ERROR", "ESP32-CAM is offline.");
       return;
     }
+    isScannerActive = true;
     video.classList.add("hidden");
     espImg.src = `${esp32Status.stream_url}?t=${Date.now()}`;
     espImg.classList.remove("hidden");
@@ -318,8 +330,9 @@ async function startKioskStream() {
       video: videoConstraints,
       audio: false,
     });
+    isScannerActive = true;
     espImg.classList.add("hidden");
-    espImg.src = "";
+    espImg.removeAttribute("src");
     video.srcObject = kioskStream;
     await video.play();
 
@@ -340,6 +353,7 @@ async function startKioskStream() {
 }
 
 function stopKioskStream() {
+  isScannerActive = false;
   if (scanInterval) {
     clearInterval(scanInterval);
     scanInterval = null;
@@ -349,12 +363,21 @@ function stopKioskStream() {
     kioskStream = null;
   }
   const espImg = document.getElementById("kioskEspImg");
-  espImg.src = "";
+  espImg.removeAttribute("src");
   espImg.classList.add("hidden");
 
-  document.getElementById("kioskVideo").classList.add("hidden");
+  const video = document.getElementById("kioskVideo");
+  video.srcObject = null;
+  video.classList.add("hidden");
   document.getElementById("faceGuide").classList.add("hidden");
   document.getElementById("cameraPlaceholder").classList.remove("hidden");
+
+  const canvas = document.getElementById("kioskCanvas");
+  if (canvas) {
+    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  resetBackendScannerCache();
 
   const btn = document.getElementById("toggleScanBtn");
   btn.textContent = "Start Scanner";
@@ -366,7 +389,9 @@ function stopKioskStream() {
 async function captureCurrentFrameBase64(target) {
   const isEsp = selectedCameraId === "esp32";
   if (isEsp) {
-    const res = await fetch(`/api/esp32/proxy_capture?t=${Date.now()}`);
+    const res = await fetch(`/api/esp32/proxy_capture?t=${Date.now()}`, {
+      cache: "no-store",
+    });
     if (!res.ok) return "";
     const blob = await res.blob();
     return await new Promise((resolve) => {
@@ -391,13 +416,13 @@ async function captureCurrentFrameBase64(target) {
 }
 
 async function captureAndVerifyFrame() {
-  if (isVerifyingFrame) return;
+  if (!isScannerActive || isVerifyingFrame) return;
   isVerifyingFrame = true;
 
   try {
     const isEsp = selectedCameraId === "esp32";
     const imageBase64 = await captureCurrentFrameBase64("kiosk");
-    if (!imageBase64) return;
+    if (!imageBase64 || !isScannerActive) return;
 
     const res = await fetch("/api/verify_frame", {
       method: "POST",
@@ -408,6 +433,9 @@ async function captureAndVerifyFrame() {
       }),
     });
     const data = await res.json();
+
+    // Discard late response if the user stopped the scanner while request was in flight
+    if (!isScannerActive) return;
 
     updateLcdBanner(data.status, data.message);
 
@@ -455,7 +483,7 @@ async function startEnrollCamera() {
       audio: false,
     });
     espImg.classList.add("hidden");
-    espImg.src = "";
+    espImg.removeAttribute("src");
     video.srcObject = enrollStream;
     await video.play();
     video.classList.remove("hidden");
@@ -473,10 +501,12 @@ function stopEnrollStream() {
     enrollStream = null;
   }
   const espImg = document.getElementById("enrollEspImg");
-  espImg.src = "";
+  espImg.removeAttribute("src");
   espImg.classList.add("hidden");
 
-  document.getElementById("enrollVideo").classList.add("hidden");
+  const video = document.getElementById("enrollVideo");
+  video.srcObject = null;
+  video.classList.add("hidden");
   document.getElementById("enrollCamHint").classList.remove("hidden");
 }
 
