@@ -49,6 +49,7 @@ latest_scan_telemetry = {
     "subject_code": "",
     "attendance_status": "",
     "prompt": "",
+    "prompt_ts": 0.0,
     "timestamp": 0.0,
 }
 
@@ -61,6 +62,7 @@ _last_alert_telemetry = {
 def publish_scan_telemetry(status, student_name="", subject_code="", attendance_status="", throttle_sec=0.0):
     now = time.time()
     latest_scan_telemetry["prompt"] = ""
+    latest_scan_telemetry["prompt_ts"] = 0.0
     if throttle_sec > 0:
         key = f"{status}:{student_name}:{subject_code}"
         if _last_alert_telemetry["key"] == key and (now - _last_alert_telemetry["timestamp"]) < throttle_sec:
@@ -144,6 +146,7 @@ def serve_proof_image(filename):
 def reset_scanner():
     reset_scanner_cache()
     latest_scan_telemetry["prompt"] = ""
+    latest_scan_telemetry["prompt_ts"] = 0.0
     latest_scan_telemetry["timestamp"] = time.time()
     _last_alert_telemetry["key"] = ""
     _last_alert_telemetry["timestamp"] = 0.0
@@ -250,6 +253,9 @@ def get_reconcile_manifest():
 def get_esp32_telemetry():
     """Ultra-lightweight endpoint polled by ESP32-CAM for zero-delay buzzer & LCD feedback."""
     esp32_node["last_seen"] = time.time()
+    if latest_scan_telemetry["prompt"] and (time.time() - latest_scan_telemetry["prompt_ts"]) > 1.2:
+        latest_scan_telemetry["prompt"] = ""
+        latest_scan_telemetry["prompt_ts"] = 0.0
     return jsonify({
         "class_status": build_lcd_class_status(),
         "last_scan": latest_scan_telemetry,
@@ -334,10 +340,14 @@ def sync_offline_capture():
     esp32_node["last_seen"] = time.time()
     auto_mark_ended_classes()
     raw_bytes = request.data
+    if not raw_bytes:
+        return jsonify({"status": "INVALID", "message": "Empty image payload"}), 400
 
     student, raw_frame = identify_offline_face(raw_bytes)
+    if raw_frame is None:
+        return jsonify({"status": "INVALID", "message": "Corrupt JPEG payload"}), 400
     if not student:
-        return jsonify({"status": "IGNORED", "student_name": "", "message": "No centered enrolled face matched"})
+        return jsonify({"status": "IGNORED", "student_name": "", "message": "No enrolled face matched"})
 
     capture_dt = parse_offline_capture_datetime(
         request.headers.get("X-Capture-Date"),
@@ -794,13 +804,15 @@ def verify_frame():
         camera_source = request.headers.get("X-Camera-Source", "esp32")
         esp32_node["last_seen"] = time.time()
 
+    class_status_label = build_lcd_class_status()
     pending_response, verified_student, raw_frame = verify_instant_presence(raw_image, source=camera_source)
     if pending_response:
+        pending_response["class_status"] = class_status_label
         p_status = pending_response.get("status", "")
         if p_status == "NO_FACE":
-            # Only publish prompt when a face is actually detected (alignment_hint non-empty)
             hint = pending_response.get("alignment_hint", "")
             latest_scan_telemetry["prompt"] = hint
+            latest_scan_telemetry["prompt_ts"] = time.time() if hint else 0.0
             latest_scan_telemetry["timestamp"] = time.time()
         elif p_status in ("UNKNOWN", "SPOOF"):
             publish_scan_telemetry(
@@ -808,14 +820,14 @@ def verify_frame():
                 "Spoof Blocked" if p_status == "SPOOF" else "Unknown Face",
                 "",
                 p_status,
-                throttle_sec=0.8,
+                throttle_sec=1.2,
             )
             pending_response["scan_seq"] = latest_scan_telemetry["seq"]
         status_code = 400 if p_status == "ERROR" else 200
         return jsonify(pending_response), status_code
 
-    latest_scan_telemetry["prompt"] = "Hold Still..."
-    latest_scan_telemetry["timestamp"] = time.time()
+    latest_scan_telemetry["prompt"] = ""
+    latest_scan_telemetry["prompt_ts"] = 0.0
 
     subject_code, subject, att_status = get_active_schedule()
     if not subject:
@@ -824,10 +836,11 @@ def verify_frame():
             verified_student["full_name"],
             "",
             "NO_CLASS",
-            throttle_sec=0.8,
+            throttle_sec=1.2,
         )
         return jsonify({
             "status": "NO_CLASS",
+            "class_status": class_status_label,
             "scan_seq": latest_scan_telemetry["seq"],
             "student_id": verified_student["student_id"],
             "student_name": verified_student["full_name"],
@@ -845,10 +858,11 @@ def verify_frame():
             verified_student["full_name"],
             display_subj,
             "NOT_ENROLLED",
-            throttle_sec=0.8,
+            throttle_sec=1.2,
         )
         return jsonify({
             "status": "NOT_ENROLLED",
+            "class_status": class_status_label,
             "scan_seq": latest_scan_telemetry["seq"],
             "student_id": verified_student["student_id"],
             "student_name": verified_student["full_name"],
@@ -874,10 +888,11 @@ def verify_frame():
             verified_student["full_name"],
             display_subj,
             att_status,
-            throttle_sec=0.8,
+            throttle_sec=1.2,
         )
         return jsonify({
             "status": "ALREADY_LOGGED",
+            "class_status": class_status_label,
             "scan_seq": latest_scan_telemetry["seq"],
             "student_id": verified_student["student_id"],
             "student_name": verified_student["full_name"],
@@ -922,6 +937,7 @@ def verify_frame():
 
     return jsonify({
         "status": "LOGGED",
+        "class_status": build_lcd_class_status(),
         "scan_seq": latest_scan_telemetry["seq"],
         "student_id": verified_student["student_id"],
         "student_name": verified_student["full_name"],
