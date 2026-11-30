@@ -63,6 +63,7 @@ const int   DAYLIGHT_OFF  = 0;
 WebServer camHttpServer(80);
 WiFiServer streamServer(81);
 WiFiClient streamClient;
+WiFiClient scanHttpClient;
 Preferences rtcPrefs;
 
 uint8_t lcdI2CAddr = 0;
@@ -70,27 +71,34 @@ bool lcdAvailable = false;
 bool buzzerAvailable = false;
 bool sdAvailable = false;
 bool serverReachable = false;
+bool isFlushingOfflineBuffer = false;
 
 unsigned long lastTelemetryMs = 0;
 unsigned long lastSyncMs = 0;
 unsigned long lastReconcileMs = 0;
 unsigned long lastLcdClockMs = 0;
+unsigned long lastLcdHardSyncMs = 0;
 unsigned long lastAutonomousScanMs = 0;
 unsigned long lastOfflineCheckMs = 0;
 unsigned long lastOfflineSaveMs = 0;
+unsigned long lastOfflineFlushAttemptMs = 0;
 unsigned long lastNvsTimeSaveMs = 0;
 unsigned long lastStreamFrameOkMs = 0;
+unsigned long lastStreamPushMs = 0;
 bool ntpInitialized = false;
 
-const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 120;
-const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1200;
-const unsigned long SYNC_INTERVAL_MS = 2200;
-const unsigned long RECONCILE_INTERVAL_MS = 20000;
+const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 180;
+const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1500;
+const unsigned long SYNC_INTERVAL_MS = 2500;
+const unsigned long RECONCILE_INTERVAL_MS = 25000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
-const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 550;
-const unsigned long OFFLINE_CHECK_INTERVAL_MS = 900;
-const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 5000;
+const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 380;
+const unsigned long OFFLINE_CHECK_INTERVAL_MS = 500;
+const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 3500;
+const unsigned long OFFLINE_FLUSH_RETRY_MS = 3000;
+const unsigned long PROMPT_MAX_HOLD_MS = 1200;
 const int MAX_OFFLINE_BUFFER_FILES = 60;
+const int MAX_OFFLINE_SYNC_BATCH = 12;
 
 // LCD & Buzzer Live State
 String currentClassStatus = "No Active Class";
@@ -103,6 +111,7 @@ String lastAlignHint = "";
 unsigned long lastAlignHintMs = 0;
 String latestTelemetryPrompt = "";
 unsigned long latestTelemetryPromptMs = 0;
+String lastTelemetryPromptToken = "";
 uint8_t lcdPromptPhase = 0;
 int buzzerRemainingBeeps = 0;
 unsigned long buzzerOnMs = 0;
@@ -110,9 +119,15 @@ unsigned long buzzerOffMs = 0;
 unsigned long buzzerNextToggleMs = 0;
 bool buzzerSounding = false;
 
-// Offline Motion / Presence Gate State
-uint8_t prevSample[64] = {0};
-size_t prevFrameLen = 0;
+// Empty-Room & Occupied-Scene Offline Presence Gate
+uint8_t emptyRoomSample[64] = {0};
+size_t emptyRoomFrameLen = 0;
+uint8_t occupiedSample[64] = {0};
+size_t occupiedFrameLen = 0;
+uint8_t offlinePresenceHits = 0;
+uint8_t offlineClearHits = 0;
+bool offlineSubjectPresent = false;
+unsigned long offlineOccupiedSinceMs = 0;
 RTC_DATA_ATTR uint32_t bufferCounter = 1;
 
 // ==========================================
@@ -207,18 +222,18 @@ String fitLcd16(const String& text) {
   return out;
 }
 
-void writeLcdLines(const String& row1, const String& row2) {
+void writeLcdLines(const String& row1, const String& row2, bool forceRewrite = false) {
   if (!lcdAvailable || lcdI2CAddr == 0) return;
   String r1 = fitLcd16(row1);
   String r2 = fitLcd16(row2);
-  if (r1 != lcdLastRow1) {
+  if (forceRewrite || r1 != lcdLastRow1) {
     lcdSetCursor(0, 0);
     for (int i = 0; i < 16; i++) {
       lcdWriteChar((uint8_t)r1[i]);
     }
     lcdLastRow1 = r1;
   }
-  if (r2 != lcdLastRow2) {
+  if (forceRewrite || r2 != lcdLastRow2) {
     lcdSetCursor(0, 1);
     for (int i = 0; i < 16; i++) {
       lcdWriteChar((uint8_t)r2[i]);
@@ -277,7 +292,7 @@ bool initI2CLcd() {
 }
 
 // ==========================================
-// 4. NON-BLOCKING MM-FMD LOW-LEVEL BUZZER
+// 4. NON-BLOCKING MM-FMD LOW-LEVEL BUZZER & LCD FEEDBACK
 // ==========================================
 bool initBuzzer() {
   Serial.flush();
@@ -308,27 +323,17 @@ bool initBuzzer() {
   delay(10);
 
   if (buzzerAvailable) {
+    gpio_reset_pin((gpio_num_t)BUZZER_PIN);
     pinMode(BUZZER_PIN, OUTPUT);
     digitalWrite(BUZZER_PIN, BUZZER_IDLE_LEVEL);
-  } else {
-    pinMode(BUZZER_PIN, INPUT);
   }
   return buzzerAvailable;
-}
-
-void triggerBuzzerPattern(int count, unsigned long onDurationMs, unsigned long offDurationMs) {
-  if (!buzzerAvailable || count <= 0) return;
-  buzzerRemainingBeeps = count;
-  buzzerOnMs = onDurationMs;
-  buzzerOffMs = offDurationMs;
-  buzzerSounding = true;
-  digitalWrite(BUZZER_PIN, BUZZER_ACTIVE_LEVEL);
-  buzzerNextToggleMs = millis() + buzzerOnMs;
 }
 
 void serviceBuzzer() {
   if (!buzzerAvailable) return;
   if (buzzerRemainingBeeps <= 0 && !buzzerSounding) return;
+
   unsigned long now = millis();
   if ((long)(now - buzzerNextToggleMs) < 0) return;
 
@@ -348,19 +353,32 @@ void serviceBuzzer() {
   }
 }
 
-void showLcdScanAlert(const String& row1, const String& row2, unsigned long holdMs = 3500) {
+void triggerBuzzerPattern(int count, unsigned long onDurationMs, unsigned long offDurationMs) {
+  if (!buzzerAvailable || count <= 0) return;
+  buzzerRemainingBeeps = 0;
+  buzzerSounding = false;
+  buzzerOnMs = onDurationMs;
+  buzzerOffMs = offDurationMs;
+  buzzerRemainingBeeps = count;
+  buzzerSounding = true;
+  digitalWrite(BUZZER_PIN, BUZZER_ACTIVE_LEVEL);
+  buzzerNextToggleMs = millis() + onDurationMs;
+}
+
+void showLcdScanAlert(const String& row1, const String& row2, unsigned long holdMs = 3200) {
   lcdAlertActive = true;
   lcdAlertUntilMs = millis() + holdMs;
   latestTelemetryPrompt = "";
+  lastTelemetryPromptToken = "";
   lastAlignHint = "";
-  writeLcdLines(row1, row2);
+  writeLcdLines(row1, row2, true);
 }
 
 void showLcdAlignmentGuidance(const String& guidance) {
   if (guidance.length() == 0) return;
   unsigned long now = millis();
   if (lcdAlertActive && (long)(now - lcdAlertUntilMs) < 0) return;
-  if (guidance == lastAlignHint && (now - lastAlignHintMs) < 450) return;
+  if (guidance == lastAlignHint && (now - lastAlignHintMs) < 400) return;
   lastAlignHint = guidance;
   lastAlignHintMs = now;
   latestTelemetryPrompt = guidance;
@@ -369,12 +387,19 @@ void showLcdAlignmentGuidance(const String& guidance) {
 }
 
 void showLcdScannerPrompt(const String& prompt) {
-  if (prompt.length() == 0) return;
+  if (prompt.length() == 0) {
+    latestTelemetryPrompt = "";
+    lastTelemetryPromptToken = "";
+    return;
+  }
   unsigned long now = millis();
   if (lcdAlertActive && (long)(now - lcdAlertUntilMs) < 0) return;
-  latestTelemetryPrompt = prompt;
-  latestTelemetryPromptMs = now;
-  writeLcdLines("Scan Face Here", prompt);
+  if (prompt != lastTelemetryPromptToken) {
+    lastTelemetryPromptToken = prompt;
+    latestTelemetryPrompt = prompt;
+    latestTelemetryPromptMs = now;
+    writeLcdLines("Scan Face Here", prompt);
+  }
 }
 
 void handleScanFeedback(const String& status, const String& studentName, const String& subjectCode, const String& attStatus) {
@@ -496,19 +521,29 @@ void readClockSnapshot(String& dateIsoOut, String& timeFileOut, String& lcdLine2
 }
 
 void refreshIdleLcdDisplay() {
-  if (!lcdAvailable) return;
+  if (!lcdAvailable || isFlushingOfflineBuffer) return;
+  unsigned long now = millis();
   if (lcdAlertActive) {
-    if ((long)(millis() - lcdAlertUntilMs) >= 0) {
+    if ((long)(now - lcdAlertUntilMs) >= 0) {
       lcdAlertActive = false;
     } else {
       return;
     }
   }
 
-  unsigned long now = millis();
-  if (latestTelemetryPrompt.length() > 0 && (now - latestTelemetryPromptMs) < 1600) {
-    writeLcdLines("Scan Face Here", latestTelemetryPrompt);
-    return;
+  if (latestTelemetryPrompt.length() > 0) {
+    if ((now - latestTelemetryPromptMs) < PROMPT_MAX_HOLD_MS) {
+      writeLcdLines("Scan Face Here", latestTelemetryPrompt);
+      return;
+    }
+    latestTelemetryPrompt = "";
+    lastTelemetryPromptToken = "";
+    lastAlignHint = "";
+  }
+
+  bool forceSync = (now - lastLcdHardSyncMs) >= 5000;
+  if (forceSync) {
+    lastLcdHardSyncMs = now;
   }
 
   String dateIso, timeFile, lcdLine2;
@@ -517,18 +552,18 @@ void refreshIdleLcdDisplay() {
 
   if (!serverReachable) {
     if (lcdPromptPhase == 2) {
-      writeLcdLines("Ready to Scan", "Offline Save SD");
+      writeLcdLines("Ready to Scan", "Offline Save SD", forceSync);
     } else {
-      writeLcdLines("Offline Scanner", lcdLine2);
+      writeLcdLines("Offline Scanner", lcdLine2, forceSync);
     }
     return;
   }
 
   if (lcdPromptPhase == 2) {
     String subPrompt = (currentClassStatus == "No Active Class") ? "Look at Camera" : currentClassStatus;
-    writeLcdLines("Ready to Scan", subPrompt);
+    writeLcdLines("Ready to Scan", subPrompt, forceSync);
   } else {
-    writeLcdLines(currentClassStatus, lcdLine2);
+    writeLcdLines(currentClassStatus, lcdLine2, forceSync);
   }
 }
 
@@ -566,34 +601,94 @@ String urlEncodeParam(const String& str) {
 }
 
 // ==========================================
-// 6. SCENE ACTIVITY GATE (OFFLINE BUFFERING)
+// 6. EMPTY-ROOM & OCCUPIED-SCENE OFFLINE PRESENCE GATE
 // ==========================================
-bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 20, float minSizeRatio = 0.085f) {
-  if (!fb || fb->len < 2048) return false;
-
-  long lenDiff = abs((long)fb->len - (long)prevFrameLen);
-  bool sizeChanged = (prevFrameLen > 0) && (lenDiff > (long)(prevFrameLen * minSizeRatio));
-
-  uint8_t currSample[64];
+void sampleFrameSignature(camera_fb_t* fb, uint8_t outSample[64]) {
   size_t usable = fb->len > 512 ? fb->len - 512 : fb->len;
   size_t step = usable / 64;
   if (step == 0) step = 1;
-
-  int diffCount = 0;
   for (int i = 0; i < 64; i++) {
     size_t idx = 256 + i * step;
     if (idx >= fb->len) idx = fb->len - 1;
-    currSample[i] = fb->buf[idx];
-    if (abs((int)currSample[i] - (int)prevSample[i]) > 28) {
+    outSample[i] = fb->buf[idx];
+  }
+}
+
+int compareFrameSignatures(const uint8_t a[64], const uint8_t b[64], int threshold = 22) {
+  int diffCount = 0;
+  for (int i = 0; i < 64; i++) {
+    if (abs((int)a[i] - (int)b[i]) > threshold) {
       diffCount++;
     }
-    prevSample[i] = currSample[i];
   }
-  bool firstRun = (prevFrameLen == 0);
-  prevFrameLen = fb->len;
+  return diffCount;
+}
 
-  if (firstRun) return false;
-  return sizeChanged || (diffCount >= minDiffPixels);
+bool hasSubjectPresenceOffline(camera_fb_t* fb) {
+  if (!fb || fb->len < 1500) return false;
+
+  uint8_t currSample[64];
+  sampleFrameSignature(fb, currSample);
+
+  if (emptyRoomFrameLen == 0) {
+    memcpy(emptyRoomSample, currSample, 64);
+    emptyRoomFrameLen = fb->len;
+    offlinePresenceHits = 0;
+    offlineClearHits = 0;
+    offlineSubjectPresent = false;
+    return false;
+  }
+
+  long emptyLenDiff = abs((long)fb->len - (long)emptyRoomFrameLen);
+  bool differsFromEmpty = (emptyLenDiff > (long)(emptyRoomFrameLen * 0.06f)) ||
+                          (compareFrameSignatures(currSample, emptyRoomSample, 20) >= 10);
+
+  if (!offlineSubjectPresent) {
+    if (differsFromEmpty) {
+      offlinePresenceHits++;
+      if (offlinePresenceHits >= 2) {
+        offlineSubjectPresent = true;
+        offlineOccupiedSinceMs = millis();
+        offlinePresenceHits = 0;
+        offlineClearHits = 0;
+        memcpy(occupiedSample, currSample, 64);
+        occupiedFrameLen = fb->len;
+        return true;
+      }
+    } else {
+      // Adapt empty-room baseline slowly when unoccupied
+      for (int i = 0; i < 64; i++) {
+        emptyRoomSample[i] = (uint8_t)((emptyRoomSample[i] * 3 + currSample[i]) / 4);
+      }
+      emptyRoomFrameLen = (emptyRoomFrameLen * 3 + fb->len) / 4;
+      offlinePresenceHits = 0;
+    }
+    return false;
+  }
+
+  // Occupied state: reset as soon as student steps away so the next student can be captured
+  if (!differsFromEmpty) {
+    offlineClearHits++;
+    if (offlineClearHits >= 2) {
+      offlineSubjectPresent = false;
+      offlinePresenceHits = 0;
+      offlineClearHits = 0;
+    }
+    return false;
+  }
+  offlineClearHits = 0;
+
+  // If a different person steps in without leaving the frame empty, re-arm after cooldown
+  if ((millis() - offlineOccupiedSinceMs) > 4000) {
+    long occLenDiff = abs((long)fb->len - (long)occupiedFrameLen);
+    bool newSubjectInFrame = (occLenDiff > (long)(occupiedFrameLen * 0.08f)) ||
+                             (compareFrameSignatures(currSample, occupiedSample, 22) >= 14);
+    if (newSubjectInFrame) {
+      offlineSubjectPresent = false;
+      offlinePresenceHits = 1;
+    }
+  }
+  return false;
 }
 
 // ==========================================
@@ -690,17 +785,20 @@ bool initMicroSD() {
 }
 
 // ==========================================
-// 8. OFFLINE BUFFERING & AUTOMATIC CLEANUP
+// 8. OFFLINE BUFFERING & LOOP-FREE BATCH CLEANUP
 // ==========================================
-void parseOfflineBufferTimestamp(const String& entryPath, String& dateOut, String& timeOut) {
+String extractBaseFilename(const String& rawPath) {
+  int slashIdx = rawPath.lastIndexOf('/');
+  return (slashIdx >= 0) ? rawPath.substring(slashIdx + 1) : rawPath;
+}
+
+void parseOfflineBufferTimestamp(const String& baseName, String& dateOut, String& timeOut) {
   dateOut = "";
   timeOut = "";
-  int slashIdx = entryPath.lastIndexOf('/');
-  String fname = (slashIdx >= 0) ? entryPath.substring(slashIdx + 1) : entryPath;
-  if (!fname.startsWith("BUF_")) return;
+  if (!baseName.startsWith("BUF_")) return;
 
-  int dotIdx = fname.lastIndexOf('.');
-  String stem = (dotIdx > 4) ? fname.substring(4, dotIdx) : fname.substring(4);
+  int dotIdx = baseName.lastIndexOf('.');
+  String stem = (dotIdx > 4) ? baseName.substring(4, dotIdx) : baseName.substring(4);
   int sepIdx = stem.indexOf('_');
   if (sepIdx > 0) {
     dateOut = stem.substring(0, sepIdx);
@@ -728,71 +826,124 @@ void bufferFrameOnlyWhenOffline(camera_fb_t* fb, const String& dateIso, const St
     img.flush();
     img.close();
     lastOfflineSaveMs = millis();
-    prevFrameLen = fb->len;
-    showLcdScanAlert("OFFLINE SAVED", timeFile, 2400);
+    showLcdScanAlert("OFFLINE SAVED", timeFile, 2200);
     triggerBuzzerPattern(1, 130, 0);
   }
   keepFlashGroundedOff();
 }
 
 void flushAndDeleteOfflineBufferToServer() {
-  if (!sdAvailable || WiFi.status() != WL_CONNECTED) return;
+  if (!sdAvailable || WiFi.status() != WL_CONNECTED || isFlushingOfflineBuffer) return;
+  unsigned long now = millis();
+  if ((now - lastOfflineFlushAttemptMs) < OFFLINE_FLUSH_RETRY_MS) return;
+  lastOfflineFlushAttemptMs = now;
+
+  // 1. Collect filenames first and close directory handle before deleting any files
+  String batchNames[MAX_OFFLINE_SYNC_BATCH];
+  int batchCount = 0;
+  bool hasMoreFiles = false;
+
   File root = SD_MMC.open("/offline_buffer");
   if (!root || !root.isDirectory()) return;
 
-  int syncedCount = 0;
-  bool announcedSync = false;
-
   File entry = root.openNextFile();
   while (entry) {
-    serviceBuzzer();
     if (!entry.isDirectory()) {
-      if (!announcedSync) {
-        announcedSync = true;
-        writeLcdLines("SYNCING OFFLINE", "Please Wait...");
-      }
-
-      String entryPath = String(entry.path());
-      String capDate, capTime;
-      parseOfflineBufferTimestamp(entryPath, capDate, capTime);
-
-      size_t fsize = entry.size();
-      uint8_t* buf = (uint8_t*)ps_malloc(fsize);
-      if (!buf) buf = (uint8_t*)malloc(fsize);
-
-      if (buf && fsize > 0) {
-        entry.read(buf, fsize);
-        entry.close();
-
-        HTTPClient http;
-        http.begin(String(SERVER_BASE) + "/api/esp32/sync_offline");
-        http.addHeader("Content-Type", "image/jpeg");
-        http.addHeader("X-Camera-Source", "esp32");
-        if (capDate.length() > 0) http.addHeader("X-Capture-Date", capDate);
-        if (capTime.length() > 0) http.addHeader("X-Capture-Time", capTime);
-        http.setTimeout(2500);
-
-        int code = http.POST(buf, fsize);
-        http.end();
-        free(buf);
-
-        if (code == 200) {
-          SD_MMC.remove(entryPath);
-          syncedCount++;
+      String baseName = extractBaseFilename(String(entry.name()));
+      if (baseName.length() > 0 && !baseName.startsWith(".")) {
+        if (batchCount < MAX_OFFLINE_SYNC_BATCH) {
+          batchNames[batchCount++] = baseName;
+        } else {
+          hasMoreFiles = true;
         }
-      } else {
-        entry.close();
-        SD_MMC.remove(entryPath);
       }
-    } else {
-      entry.close();
     }
+    entry.close();
     entry = root.openNextFile();
   }
   root.close();
 
-  if (syncedCount > 0) {
-    showLcdScanAlert("SYNCED OFFLINE", String(syncedCount) + " Capture(s)", 2500);
+  if (batchCount == 0) return;
+
+  // 2. Upload each file using normalized /offline_buffer/<baseName> path and delete upon completion
+  isFlushingOfflineBuffer = true;
+  writeLcdLines("SYNCING OFFLINE", "Please Wait...", true);
+
+  int loggedCount = 0;
+  int processedCount = 0;
+
+  for (int i = 0; i < batchCount; i++) {
+    serviceBuzzer();
+    String baseName = batchNames[i];
+    String fullPath = "/offline_buffer/" + baseName;
+    if (!SD_MMC.exists(fullPath)) continue;
+
+    File imgFile = SD_MMC.open(fullPath, FILE_READ);
+    if (!imgFile) {
+      SD_MMC.remove(fullPath);
+      continue;
+    }
+
+    size_t fsize = imgFile.size();
+    uint8_t* buf = (uint8_t*)ps_malloc(fsize);
+    if (!buf) buf = (uint8_t*)malloc(fsize);
+
+    if (!buf || fsize == 0) {
+      imgFile.close();
+      if (buf) free(buf);
+      SD_MMC.remove(fullPath);
+      continue;
+    }
+
+    size_t bytesRead = imgFile.read(buf, fsize);
+    imgFile.close();
+
+    if (bytesRead == 0) {
+      free(buf);
+      SD_MMC.remove(fullPath);
+      continue;
+    }
+
+    String capDate, capTime;
+    parseOfflineBufferTimestamp(baseName, capDate, capTime);
+
+    HTTPClient http;
+    http.begin(String(SERVER_BASE) + "/api/esp32/sync_offline");
+    http.addHeader("Content-Type", "image/jpeg");
+    http.addHeader("X-Camera-Source", "esp32");
+    if (capDate.length() > 0) http.addHeader("X-Capture-Date", capDate);
+    if (capTime.length() > 0) http.addHeader("X-Capture-Time", capTime);
+    http.setConnectTimeout(1500);
+    http.setTimeout(4000);
+
+    int code = http.POST(buf, bytesRead);
+    String respBody = (code == 200) ? http.getString() : "";
+    http.end();
+    free(buf);
+
+    if (code == 200 || code == 400) {
+      SD_MMC.remove(fullPath);
+      processedCount++;
+      if (code == 200 && respBody.indexOf("\"LOGGED\"") >= 0) {
+        loggedCount++;
+      }
+    } else {
+      // Server temporarily unreachable; stop batch and retry later
+      break;
+    }
+    yield();
+  }
+
+  isFlushingOfflineBuffer = false;
+  if (hasMoreFiles) {
+    lastOfflineFlushAttemptMs = 0;
+  }
+
+  if (loggedCount > 0) {
+    showLcdScanAlert("SYNCED OFFLINE", String(loggedCount) + " Attended", 2600);
+    triggerBuzzerPattern(1, 150, 0);
+  } else if (processedCount > 0) {
+    showLcdScanAlert("SYNCED OFFLINE", String(processedCount) + " Processed", 2000);
   }
   keepFlashGroundedOff();
 }
@@ -801,23 +952,22 @@ void flushAndDeleteOfflineBufferToServer() {
 // 9. AUTONOMOUS DIRECT SCANNER (WORKS WITHOUT WEB DASHBOARD)
 // ==========================================
 void runAutonomousServerScan() {
+  if (isFlushingOfflineBuffer) return;
   if (WiFi.status() != WL_CONNECTED) {
     serverReachable = false;
     return;
   }
 
-  camera_fb_t* stale = esp_camera_fb_get();
-  if (stale) esp_camera_fb_return(stale);
-
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) return;
 
   HTTPClient http;
-  http.begin(String(SERVER_BASE) + "/api/verify_frame");
+  http.setReuse(true);
+  http.begin(scanHttpClient, String(SERVER_BASE) + "/api/verify_frame");
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("X-Camera-Source", "esp32");
-  http.setConnectTimeout(serverReachable ? 700 : 350);
-  http.setTimeout(serverReachable ? 1500 : 500);
+  http.setConnectTimeout(serverReachable ? 500 : 300);
+  http.setTimeout(serverReachable ? 1200 : 400);
 
   int code = http.POST(fb->buf, fb->len);
   String payload = (code == 200) ? http.getString() : "";
@@ -827,11 +977,21 @@ void runAutonomousServerScan() {
     bool wasOffline = !serverReachable;
     serverReachable = true;
     if (wasOffline) {
+      offlineSubjectPresent = false;
+      emptyRoomFrameLen = 0;
+      esp_camera_fb_return(fb);
       flushAndDeleteOfflineBufferToServer();
+      keepFlashGroundedOff();
+      return;
     }
 
     JsonDocument doc;
     if (!deserializeJson(doc, payload)) {
+      const char* clsStatus = doc["class_status"] | "";
+      if (strlen(clsStatus) > 0) {
+        currentClassStatus = String(clsStatus);
+      }
+
       int scanSeq      = doc["scan_seq"] | -1;
       String status    = doc["status"] | "";
       String stuName   = doc["student_name"] | "";
@@ -863,12 +1023,13 @@ void runAutonomousServerScan() {
           showLcdAlignmentGuidance(alignHint);
         } else {
           latestTelemetryPrompt = "";
+          lastTelemetryPromptToken = "";
         }
       }
     }
   } else {
     serverReachable = false;
-    if (sdAvailable && hasSceneActivity(fb, 20, 0.085f)) {
+    if (sdAvailable && hasSubjectPresenceOffline(fb)) {
       String dateIso, timeFile, lcdLine2;
       readClockSnapshot(dateIso, timeFile, lcdLine2);
       bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
@@ -883,6 +1044,7 @@ void runAutonomousServerScan() {
 // 10. FAST ZERO-DELAY TELEMETRY & 1:1 MICROSD SYNC
 // ==========================================
 void pollFastTelemetry() {
+  if (isFlushingOfflineBuffer) return;
   if (WiFi.status() != WL_CONNECTED) {
     serverReachable = false;
     return;
@@ -931,9 +1093,11 @@ void pollFastTelemetry() {
       }
     }
 
+    http.end();
     if (wasOffline) {
       flushAndDeleteOfflineBufferToServer();
     }
+    return;
   } else {
     serverReachable = false;
   }
@@ -983,7 +1147,7 @@ bool downloadFileFromServerToSd(const String& localRelPath, const String& sdPath
 }
 
 void processPendingSdSyncTasks() {
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED || isFlushingOfflineBuffer) return;
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/sync_tasks");
@@ -1030,7 +1194,7 @@ void processPendingSdSyncTasks() {
 }
 
 void reconcileFullSdManifest() {
-  if (!sdAvailable || WiFi.status() != WL_CONNECTED) return;
+  if (!sdAvailable || WiFi.status() != WL_CONNECTED || isFlushingOfflineBuffer) return;
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/reconcile_manifest");
@@ -1091,10 +1255,13 @@ bool sendHeartbeatToServer() {
   bool wasOffline = !serverReachable;
   serverReachable = (code == 200);
 
-  if (serverReachable && wasOffline) {
+  if (serverReachable) {
+    // Always drain any buffered offline files whenever server is reachable
     flushAndDeleteOfflineBufferToServer();
-    processPendingSdSyncTasks();
-    reconcileFullSdManifest();
+    if (wasOffline) {
+      processPendingSdSyncTasks();
+      reconcileFullSdManifest();
+    }
   }
   return serverReachable;
 }
@@ -1103,9 +1270,6 @@ bool sendHeartbeatToServer() {
 // 11. HIGH-SPEED WEB DASHBOARD STREAMING ENDPOINTS
 // ==========================================
 void handleSingleCapture() {
-  camera_fb_t* stale = esp_camera_fb_get();
-  if (stale) esp_camera_fb_return(stale);
-
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     camHttpServer.send(503, "text/plain", "Camera capture failed");
@@ -1125,7 +1289,7 @@ void serviceMjpegStream() {
     streamClient = streamServer.available();
     if (streamClient) {
       streamClient.setNoDelay(true);
-      streamClient.setTimeout(400);
+      streamClient.setTimeout(350);
       while (streamClient.available()) {
         streamClient.read();
       }
@@ -1136,20 +1300,24 @@ void serviceMjpegStream() {
       streamClient.println("Access-Control-Allow-Origin: *");
       streamClient.println();
       lastStreamFrameOkMs = millis();
+      lastStreamPushMs = 0;
     }
   }
 
   if (streamClient && streamClient.connected()) {
+    unsigned long now = millis();
+    if ((now - lastStreamPushMs) < 35) return;
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
       streamClient.printf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", fb->len);
       size_t written = streamClient.write(fb->buf, fb->len);
       streamClient.print("\r\n");
       esp_camera_fb_return(fb);
-      if (written == 0 || (millis() - lastStreamFrameOkMs) > 2500) {
+      lastStreamPushMs = now;
+      if (written == 0 || (now - lastStreamFrameOkMs) > 2500) {
         streamClient.stop();
       } else {
-        lastStreamFrameOkMs = millis();
+        lastStreamFrameOkMs = now;
       }
     }
   }
@@ -1205,7 +1373,6 @@ void setup() {
 
     if (sendHeartbeatToServer()) {
       pollFastTelemetry();
-      flushAndDeleteOfflineBufferToServer();
       processPendingSdSyncTasks();
       reconcileFullSdManifest();
     }
@@ -1245,11 +1412,12 @@ void loop() {
 
     isStreamingLive = (streamClient && streamClient.connected());
 
-    // Zero-delay telemetry poll when web dashboard is streaming
-    unsigned long telemInterval = serverReachable ? TELEMETRY_INTERVAL_ONLINE_MS : TELEMETRY_INTERVAL_OFFLINE_MS;
-    if (millis() - lastTelemetryMs >= telemInterval) {
-      lastTelemetryMs = millis();
-      pollFastTelemetry();
+    if (isStreamingLive) {
+      unsigned long telemInterval = serverReachable ? TELEMETRY_INTERVAL_ONLINE_MS : TELEMETRY_INTERVAL_OFFLINE_MS;
+      if (millis() - lastTelemetryMs >= telemInterval) {
+        lastTelemetryMs = millis();
+        pollFastTelemetry();
+      }
     }
 
     if (millis() - lastSyncMs >= SYNC_INTERVAL_MS) {
@@ -1285,7 +1453,7 @@ void loop() {
     lastOfflineCheckMs = millis();
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
-      if (hasSceneActivity(fb, 20, 0.085f)) {
+      if (hasSubjectPresenceOffline(fb)) {
         String dateIso, timeFile, lcdLine2;
         readClockSnapshot(dateIso, timeFile, lcdLine2);
         bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
