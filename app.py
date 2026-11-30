@@ -14,9 +14,12 @@ from database import (
     get_active_schedule,
     get_db,
     get_schedule_at_datetime,
+    get_student_subjects,
     init_db,
+    is_student_enrolled_in_subject,
     queue_sd_sync,
     rebuild_all_daily_csvs,
+    set_student_subjects,
     sync_daily_csv_both_ends,
     validate_schedule_input,
 )
@@ -48,14 +51,27 @@ latest_scan_telemetry = {
     "timestamp": 0.0,
 }
 
+_last_alert_telemetry = {
+    "key": "",
+    "timestamp": 0.0,
+}
 
-def publish_scan_telemetry(status, student_name="", subject_code="", attendance_status=""):
+
+def publish_scan_telemetry(status, student_name="", subject_code="", attendance_status="", throttle_sec=0.0):
+    now = time.time()
+    if throttle_sec > 0:
+        key = f"{status}:{student_name}:{subject_code}"
+        if _last_alert_telemetry["key"] == key and (now - _last_alert_telemetry["timestamp"]) < throttle_sec:
+            return
+        _last_alert_telemetry["key"] = key
+        _last_alert_telemetry["timestamp"] = now
+
     latest_scan_telemetry["seq"] += 1
     latest_scan_telemetry["status"] = status
     latest_scan_telemetry["student_name"] = student_name
     latest_scan_telemetry["subject_code"] = subject_code
     latest_scan_telemetry["attendance_status"] = attendance_status
-    latest_scan_telemetry["timestamp"] = time.time()
+    latest_scan_telemetry["timestamp"] = now
 
 
 def get_esp32_status():
@@ -182,12 +198,6 @@ def download_portrait(filename):
 
 @app.route("/api/esp32/reconcile_manifest", methods=["GET"])
 def get_reconcile_manifest():
-    """
-    Returns the complete, authoritative 1:1 list of all files that must exist on the SD card:
-      - /enrolled_faces/<StudentID>_<StudentName>.jpg
-      - /captured_proofs/<Date>/<SubjectCode>/<Date>_<Time>_<StudentID>_<StudentName>_<Status>.jpg
-      - /attendance_logs/<Date>/<SubjectCode>/<Date>_<SubjectCode>_attendance.csv
-    """
     esp32_node["last_seen"] = time.time()
     auto_mark_ended_classes()
 
@@ -230,6 +240,16 @@ def get_reconcile_manifest():
     return jsonify({"files": files})
 
 
+@app.route("/api/esp32/telemetry", methods=["GET"])
+def get_esp32_telemetry():
+    """Ultra-lightweight endpoint polled by ESP32-CAM for zero-delay buzzer & LCD feedback."""
+    esp32_node["last_seen"] = time.time()
+    return jsonify({
+        "class_status": build_lcd_class_status(),
+        "last_scan": latest_scan_telemetry,
+    })
+
+
 @app.route("/api/esp32/sync_tasks", methods=["GET"])
 def get_esp32_sync_tasks():
     """Returns pending local->SD tasks plus latest scan feedback for LCD & Buzzer."""
@@ -269,7 +289,6 @@ def get_esp32_sync_tasks():
 
 @app.route("/api/esp32/download_sync_file", methods=["GET"])
 def download_sync_file():
-    """Streams any queued portrait, capture photo, or daily CSV to the ESP32-CAM."""
     esp32_node["last_seen"] = time.time()
     rel_path = request.args.get("path", "").strip().lstrip("/\\")
     if not rel_path:
@@ -320,15 +339,28 @@ def sync_offline_capture():
     )
     subject_code, subject, att_status = get_schedule_at_datetime(capture_dt)
     if not subject:
-        subject_code = "OFFLINE"
-        subject = "Offline Sync"
-        att_status = "PRESENT"
+        return jsonify({
+            "status": "NO_CLASS",
+            "student_id": student["student_id"],
+            "student_name": student["full_name"],
+            "message": "No active class at capture timestamp",
+        })
+
+    conn = get_db()
+    if not is_student_enrolled_in_subject(conn, student["student_id"], subject):
+        conn.close()
+        return jsonify({
+            "status": "NOT_ENROLLED",
+            "student_id": student["student_id"],
+            "student_name": student["full_name"],
+            "subject_code": subject_code,
+            "message": f"{student['full_name']} is not enrolled in {subject_code or subject}",
+        })
 
     date_str = capture_dt.strftime("%Y-%m-%d")
     time_str = capture_dt.strftime("%I:%M:%S %p")
     display_subj = subject_code or subject
 
-    conn = get_db()
     existing = conn.execute(
         "SELECT id, status FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
         (student["student_id"], subject, date_str),
@@ -379,6 +411,7 @@ def sync_offline_capture():
 
     return jsonify({
         "status": "LOGGED",
+        "scan_seq": latest_scan_telemetry["seq"],
         "student_id": student["student_id"],
         "student_name": student["full_name"],
         "attendance_status": att_status,
@@ -397,6 +430,7 @@ def dashboard_data():
     for r in conn.execute("SELECT * FROM students ORDER BY full_name").fetchall():
         stu_dict = dict(r)
         stu_dict["photo_url"] = resolve_student_photo_url(stu_dict["student_id"])
+        stu_dict["subjects"] = get_student_subjects(conn, stu_dict["student_id"])
         students.append(stu_dict)
 
     schedules = [dict(r) for r in conn.execute("""
@@ -412,7 +446,12 @@ def dashboard_data():
             ELSE 8
         END, start_time ASC
     """).fetchall()]
-    logs = [dict(r) for r in conn.execute("SELECT * FROM attendance_logs ORDER BY date_str DESC, id DESC").fetchall()]
+    logs = []
+    for r in conn.execute("SELECT * FROM attendance_logs ORDER BY date_str DESC, id DESC").fetchall():
+        log_dict = dict(r)
+        if log_dict.get("proof_image"):
+            log_dict["proof_image"] = log_dict["proof_image"].replace("\\", "/").lstrip("/")
+        logs.append(log_dict)
     conn.close()
 
     active_code, active_subject, _ = get_active_schedule()
@@ -433,11 +472,15 @@ def enroll_student():
     student_id = data.get("student_id", "").strip()
     full_name = " ".join(data.get("full_name", "").split())
     section = data.get("section", "CPE-3B").strip() or "CPE-3B"
+    subjects = data.get("subjects", [])
     image_data = data.get("image", "")
     camera_source = data.get("source", "webcam")
 
     if not student_id or not full_name or not image_data:
         return jsonify({"success": False, "message": "Student ID, Name, and Photo are required."}), 400
+
+    if not subjects:
+        return jsonify({"success": False, "message": "Select at least one enrolled subject."}), 400
 
     if len(student_id) > 40 or len(full_name) > 80:
         return jsonify({"success": False, "message": "Student ID or Full Name exceeds maximum length."}), 400
@@ -468,6 +511,7 @@ def enroll_student():
         INSERT INTO students (student_id, full_name, section, embedding_file, created_at)
         VALUES (?, ?, ?, ?, ?)
     """, (student_id, full_name, section, emb_filename, datetime.now().strftime("%Y-%m-%d %I:%M %p")))
+    set_student_subjects(conn, student_id, subjects)
 
     if portrait_fname:
         queue_sd_sync(
@@ -489,11 +533,15 @@ def update_student(original_id):
     new_id = data.get("student_id", "").strip()
     full_name = " ".join(data.get("full_name", "").split())
     section = data.get("section", "CPE-3B").strip() or "CPE-3B"
+    subjects = data.get("subjects", [])
     image_data = data.get("image", "")
     camera_source = data.get("source", "webcam")
 
     if not new_id or not full_name:
         return jsonify({"success": False, "message": "Student ID and Full Name are required."}), 400
+
+    if not subjects:
+        return jsonify({"success": False, "message": "Select at least one enrolled subject."}), 400
 
     if len(new_id) > 40 or len(full_name) > 80:
         return jsonify({"success": False, "message": "Student ID or Full Name exceeds maximum length."}), 400
@@ -576,6 +624,10 @@ def update_student(original_id):
         WHERE student_id = ?
     """, (new_id, full_name, section, emb_filename, original_id))
 
+    if new_id != original_id:
+        conn.execute("DELETE FROM student_subjects WHERE student_id = ?", (original_id,))
+    set_student_subjects(conn, new_id, subjects)
+
     affected_logs = conn.execute(
         "SELECT id, subject_code, subject, date_str, proof_image FROM attendance_logs WHERE student_id = ?",
         (original_id,),
@@ -632,6 +684,7 @@ def delete_student(student_id):
             if fname.startswith(f"{safe_id}_") and fname.endswith(".jpg"):
                 os.remove(os.path.join("enrolled_faces", fname))
                 queue_sd_sync(conn, "DELETE_FILE", f"/enrolled_faces/{fname}")
+        conn.execute("DELETE FROM student_subjects WHERE student_id = ?", (student_id,))
         conn.execute("DELETE FROM students WHERE student_id = ?", (student_id,))
         conn.commit()
     conn.close()
@@ -689,6 +742,11 @@ def update_schedule(sched_id):
         WHERE id = ?
     """, (day_of_week, subject_code, subject, start_time, end_time, sched_id))
 
+    conn.execute(
+        "UPDATE student_subjects SET subject_code = ?, subject = ? WHERE subject = ?",
+        (subject_code, subject, existing["subject"]),
+    )
+
     affected_dates = [
         r["date_str"]
         for r in conn.execute("SELECT DISTINCT date_str FROM attendance_logs WHERE subject = ?", (existing["subject"],)).fetchall()
@@ -706,7 +764,12 @@ def update_schedule(sched_id):
 @app.route("/api/schedules/<int:sched_id>", methods=["DELETE"])
 def delete_schedule(sched_id):
     conn = get_db()
+    row = conn.execute("SELECT subject FROM schedules WHERE id = ?", (sched_id,)).fetchone()
     conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+    if row:
+        remaining = conn.execute("SELECT 1 FROM schedules WHERE subject = ?", (row["subject"],)).fetchone()
+        if not remaining:
+            conn.execute("DELETE FROM student_subjects WHERE subject = ?", (row["subject"],))
     conn.commit()
     conn.close()
     return jsonify({"success": True})
@@ -729,26 +792,62 @@ def verify_frame():
     if pending_response:
         p_status = pending_response.get("status", "")
         if p_status in ("UNKNOWN", "SPOOF"):
-            publish_scan_telemetry(p_status, "Unknown Face", "", p_status)
+            publish_scan_telemetry(
+                p_status,
+                "Spoof Blocked" if p_status == "SPOOF" else "Unknown Face",
+                "",
+                p_status,
+                throttle_sec=0.8,
+            )
+            pending_response["scan_seq"] = latest_scan_telemetry["seq"]
         status_code = 400 if p_status == "ERROR" else 200
         return jsonify(pending_response), status_code
 
     subject_code, subject, att_status = get_active_schedule()
     if not subject:
-        publish_scan_telemetry("NO_CLASS", verified_student["full_name"], "", "NO_CLASS")
+        publish_scan_telemetry(
+            "NO_CLASS",
+            verified_student["full_name"],
+            "",
+            "NO_CLASS",
+            throttle_sec=0.8,
+        )
         return jsonify({
             "status": "NO_CLASS",
+            "scan_seq": latest_scan_telemetry["seq"],
             "student_id": verified_student["student_id"],
             "student_name": verified_student["full_name"],
+            "attendance_status": "NO_CLASS",
             "message": "No Active Class"
+        })
+
+    display_subj = subject_code or subject
+    conn = get_db()
+
+    if not is_student_enrolled_in_subject(conn, verified_student["student_id"], subject):
+        conn.close()
+        publish_scan_telemetry(
+            "NOT_ENROLLED",
+            verified_student["full_name"],
+            display_subj,
+            "NOT_ENROLLED",
+            throttle_sec=0.8,
+        )
+        return jsonify({
+            "status": "NOT_ENROLLED",
+            "scan_seq": latest_scan_telemetry["seq"],
+            "student_id": verified_student["student_id"],
+            "student_name": verified_student["full_name"],
+            "subject_code": subject_code,
+            "subject": subject,
+            "attendance_status": "NOT_ENROLLED",
+            "message": f"{verified_student['full_name']} • Not Enrolled ({display_subj})"
         })
 
     now_dt = datetime.now()
     date_str = now_dt.strftime("%Y-%m-%d")
     time_str = now_dt.strftime("%I:%M:%S %p")
-    display_subj = subject_code or subject
 
-    conn = get_db()
     existing = conn.execute(
         "SELECT id, status FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
         (verified_student["student_id"], subject, date_str),
@@ -761,9 +860,11 @@ def verify_frame():
             verified_student["full_name"],
             display_subj,
             att_status,
+            throttle_sec=0.8,
         )
         return jsonify({
             "status": "ALREADY_LOGGED",
+            "scan_seq": latest_scan_telemetry["seq"],
             "student_id": verified_student["student_id"],
             "student_name": verified_student["full_name"],
             "subject_code": subject_code,
@@ -807,6 +908,7 @@ def verify_frame():
 
     return jsonify({
         "status": "LOGGED",
+        "scan_seq": latest_scan_telemetry["seq"],
         "student_id": verified_student["student_id"],
         "student_name": verified_student["full_name"],
         "subject_code": subject_code,
