@@ -313,6 +313,10 @@ async function loadDashboardData() {
     ? prevFilterStu
     : "";
 
+  if (prevFilterStu && !filterStuSel.value) {
+    resetCalendarSelection();
+  }
+
   renderRecentScans();
   refreshLogsDisplay();
   renderStudentsTable();
@@ -469,6 +473,19 @@ function renderDayGroupedSchedules() {
 }
 
 // --- ATTENDANCE LOGS ---
+function resetCalendarSelection() {
+  selectedCalendarDate = "";
+  const detailBox = document.getElementById("calendarDayDetail");
+  if (detailBox) {
+    detailBox.textContent = "Click a date above to view attendance details.";
+  }
+}
+
+function onFilterChange() {
+  resetCalendarSelection();
+  refreshLogsDisplay();
+}
+
 function onLogDateScopeChange() {
   const scope = document.getElementById("logDateScope").value;
   const dateInput = document.getElementById("filterDate");
@@ -478,6 +495,7 @@ function onLogDateScopeChange() {
   } else {
     dateInput.classList.add("hidden");
   }
+  resetCalendarSelection();
   refreshLogsDisplay();
 }
 
@@ -552,9 +570,10 @@ function refreshLogsDisplay() {
   renderDayGroupedLogsTable(filtered);
   renderAttendanceCalendar(filtered);
 
-  // Sync the calendar bottom detail box with the active student/subject/date filter
   if (selectedCalendarDate) {
     inspectCalendarDate(selectedCalendarDate);
+  } else {
+    resetCalendarSelection();
   }
 }
 
@@ -804,6 +823,7 @@ function changeCalendarMonth(delta) {
     calMonth = 0;
     calYear++;
   }
+  resetCalendarSelection();
   refreshLogsDisplay();
 }
 
@@ -811,21 +831,18 @@ function jumpCalendarToday() {
   const now = new Date();
   calYear = now.getFullYear();
   calMonth = now.getMonth();
-  selectedCalendarDate = "";
-  document.getElementById("calendarDayDetail").textContent =
-    "Click a date above to view attendance details.";
+  resetCalendarSelection();
   refreshLogsDisplay();
 }
 
 function openStudentCalendar(studentId) {
-  selectedCalendarDate = "";
-  document.getElementById("calendarDayDetail").textContent =
-    "Click a date above to view attendance details.";
+  resetCalendarSelection();
   switchTab("logs");
   setTimeout(() => {
     document.getElementById("logDateScope").value = "all";
     document.getElementById("filterDate").classList.add("hidden");
     document.getElementById("filterStudent").value = studentId;
+    resetCalendarSelection();
     setLogViewMode("calendar");
   }, 100);
 }
@@ -1055,15 +1072,6 @@ async function deleteSchedule(id) {
 
   await fetch(`/api/schedules/${id}`, { method: "DELETE" });
   if (editingScheduleId === id) resetScheduleForm();
-  loadDashboardData();
-}
-
-async function clearTestLogs() {
-  if (!confirm("Clear all attendance logs?")) return;
-  await fetch("/api/logs/clear", { method: "DELETE" });
-  selectedCalendarDate = "";
-  document.getElementById("calendarDayDetail").textContent =
-    "Click a date above to view attendance details.";
   loadDashboardData();
 }
 

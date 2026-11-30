@@ -188,6 +188,8 @@ def validate_schedule_input(conn, day_of_week, subject_code, subject, start_time
         return "Please select a valid day of the week."
     if not subject_code or not subject or not start_time or not end_time:
         return "Day, Subject Code, Subject Name, Start Time, and End Time are required."
+    if len(subject_code) > 24 or len(subject) > 80:
+        return "Subject Code or Subject Name exceeds maximum length."
 
     try:
         new_start = time_to_minutes(start_time)
@@ -217,24 +219,28 @@ def validate_schedule_input(conn, day_of_week, subject_code, subject, start_time
     return None
 
 
-def get_active_schedule():
-    """Returns (subject_code, subject_name, status) if current day & time falls within a scheduled class."""
-    now = datetime.now()
-    current_day = now.strftime("%A")
-    now_mins = now.hour * 60 + now.minute
+def get_schedule_at_datetime(target_dt):
+    """Returns (subject_code, subject_name, status) for a specific datetime."""
+    day_name = target_dt.strftime("%A")
+    target_mins = target_dt.hour * 60 + target_dt.minute
 
     conn = get_db()
-    schedules = conn.execute("SELECT * FROM schedules WHERE day_of_week = ?", (current_day,)).fetchall()
+    schedules = conn.execute("SELECT * FROM schedules WHERE day_of_week = ?", (day_name,)).fetchall()
     conn.close()
 
     for sched in schedules:
         start_mins = time_to_minutes(sched["start_time"])
         end_mins = time_to_minutes(sched["end_time"])
-        if start_mins <= now_mins <= end_mins:
-            status = "LATE" if (now_mins - start_mins) > 15 else "PRESENT"
+        if start_mins <= target_mins <= end_mins:
+            status = "LATE" if (target_mins - start_mins) > 15 else "PRESENT"
             return sched["subject_code"], sched["subject"], status
 
     return None, None, None
+
+
+def get_active_schedule():
+    """Returns (subject_code, subject_name, status) if current day & time falls within a scheduled class."""
+    return get_schedule_at_datetime(datetime.now())
 
 
 def _parse_student_enrolled_date(created_at_str, fallback_date):
@@ -255,7 +261,6 @@ def auto_mark_ended_classes():
     """
     now = datetime.now()
     today_date = now.date()
-    today_str = now.strftime("%Y-%m-%d")
     now_mins = now.hour * 60 + now.minute
 
     conn = get_db()
@@ -290,7 +295,7 @@ def auto_mark_ended_classes():
 
         for sched in schedules_by_day.get(day_name, []):
             end_mins = time_to_minutes(sched["end_time"])
-            if is_today and now_mins <= end_mins:
+            if is_today and now_mins < end_mins:
                 continue
 
             for stu in student_records:

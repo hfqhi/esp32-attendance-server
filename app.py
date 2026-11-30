@@ -13,6 +13,7 @@ from database import (
     auto_mark_ended_classes,
     get_active_schedule,
     get_db,
+    get_schedule_at_datetime,
     init_db,
     queue_sd_sync,
     rebuild_all_daily_csvs,
@@ -99,6 +100,18 @@ def make_safe_embedding_filename(student_id):
     return f"{safe_id}.npy"
 
 
+def parse_offline_capture_datetime(date_header, time_header):
+    """Parses X-Capture-Date (YYYY-MM-DD) and X-Capture-Time (HH-MM-SSAM/PM) from ESP32 offline buffer."""
+    d_str = str(date_header or "").strip()
+    t_str = str(time_header or "").strip()
+    if d_str and d_str != "0000-00-00" and t_str:
+        try:
+            return datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %I-%M-%S%p")
+        except ValueError:
+            pass
+    return datetime.now()
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -144,9 +157,11 @@ def proxy_esp32_capture():
     if not status["online"]:
         return jsonify({"success": False, "message": "ESP32-CAM is offline."}), 503
     try:
-        with urllib.request.urlopen(status["capture_url"], timeout=3) as resp:
+        with urllib.request.urlopen(status["capture_url"], timeout=2) as resp:
             img_bytes = resp.read()
-        return Response(img_bytes, mimetype="image/jpeg")
+        resp_out = Response(img_bytes, mimetype="image/jpeg")
+        resp_out.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        return resp_out
     except Exception as exc:
         return jsonify({"success": False, "message": str(exc)}), 502
 
@@ -299,24 +314,27 @@ def sync_offline_capture():
     if not student:
         return jsonify({"status": "IGNORED", "student_name": "", "message": "No centered enrolled face matched"})
 
-    subject_code, subject, att_status = get_active_schedule()
+    capture_dt = parse_offline_capture_datetime(
+        request.headers.get("X-Capture-Date"),
+        request.headers.get("X-Capture-Time"),
+    )
+    subject_code, subject, att_status = get_schedule_at_datetime(capture_dt)
     if not subject:
         subject_code = "OFFLINE"
         subject = "Offline Sync"
         att_status = "PRESENT"
 
-    now_dt = datetime.now()
-    date_str = now_dt.strftime("%Y-%m-%d")
-    time_str = now_dt.strftime("%I:%M:%S %p")
+    date_str = capture_dt.strftime("%Y-%m-%d")
+    time_str = capture_dt.strftime("%I:%M:%S %p")
     display_subj = subject_code or subject
 
     conn = get_db()
     existing = conn.execute(
-        "SELECT id FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
+        "SELECT id, status FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
         (student["student_id"], subject, date_str),
     ).fetchone()
 
-    if existing:
+    if existing and existing["status"] != "ABSENT":
         conn.close()
         return jsonify({
             "status": "ALREADY_LOGGED",
@@ -324,7 +342,7 @@ def sync_offline_capture():
             "student_name": student["full_name"],
             "subject_code": subject_code,
             "attendance_status": att_status,
-            "message": "Already logged today",
+            "message": "Already logged",
         })
 
     proof_rel, sd_target = save_proof_snapshot(
@@ -333,13 +351,21 @@ def sync_offline_capture():
         student["full_name"],
         subject_code,
         status=att_status,
+        capture_dt=capture_dt,
     )
 
     try:
-        conn.execute("""
-            INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (student["student_id"], student["full_name"], subject_code or "", subject, att_status, date_str, time_str, proof_rel))
+        if existing and existing["status"] == "ABSENT":
+            conn.execute("""
+                UPDATE attendance_logs
+                SET subject_code = ?, status = ?, time_str = ?, proof_image = ?
+                WHERE id = ?
+            """, (subject_code or "", att_status, time_str, proof_rel, existing["id"]))
+        else:
+            conn.execute("""
+                INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (student["student_id"], student["full_name"], subject_code or "", subject, att_status, date_str, time_str, proof_rel))
 
         if proof_rel and sd_target:
             queue_sd_sync(conn, "DOWNLOAD_FILE", sd_target, local_rel_path=f"captured_proofs/{proof_rel}")
@@ -403,7 +429,7 @@ def dashboard_data():
 
 @app.route("/api/enroll", methods=["POST"])
 def enroll_student():
-    data = request.json
+    data = request.json or {}
     student_id = data.get("student_id", "").strip()
     full_name = " ".join(data.get("full_name", "").split())
     section = data.get("section", "CPE-3B").strip() or "CPE-3B"
@@ -412,6 +438,9 @@ def enroll_student():
 
     if not student_id or not full_name or not image_data:
         return jsonify({"success": False, "message": "Student ID, Name, and Photo are required."}), 400
+
+    if len(student_id) > 40 or len(full_name) > 80:
+        return jsonify({"success": False, "message": "Student ID or Full Name exceeds maximum length."}), 400
 
     emb_filename = make_safe_embedding_filename(student_id)
     if not emb_filename:
@@ -456,7 +485,7 @@ def enroll_student():
 
 @app.route("/api/students/<original_id>", methods=["PUT"])
 def update_student(original_id):
-    data = request.json
+    data = request.json or {}
     new_id = data.get("student_id", "").strip()
     full_name = " ".join(data.get("full_name", "").split())
     section = data.get("section", "CPE-3B").strip() or "CPE-3B"
@@ -465,6 +494,9 @@ def update_student(original_id):
 
     if not new_id or not full_name:
         return jsonify({"success": False, "message": "Student ID and Full Name are required."}), 400
+
+    if len(new_id) > 40 or len(full_name) > 80:
+        return jsonify({"success": False, "message": "Student ID or Full Name exceeds maximum length."}), 400
 
     new_emb_filename = make_safe_embedding_filename(new_id)
     if not new_emb_filename:
@@ -608,7 +640,7 @@ def delete_student(student_id):
 
 @app.route("/api/schedules", methods=["POST"])
 def add_schedule():
-    data = request.json
+    data = request.json or {}
     day_of_week = data.get("day_of_week", "").strip()
     subject_code = " ".join(data.get("subject_code", "").split()).upper()
     subject = " ".join(data.get("subject", "").split())
@@ -633,7 +665,7 @@ def add_schedule():
 
 @app.route("/api/schedules/<int:sched_id>", methods=["PUT"])
 def update_schedule(sched_id):
-    data = request.json
+    data = request.json or {}
     day_of_week = data.get("day_of_week", "").strip()
     subject_code = " ".join(data.get("subject_code", "").split()).upper()
     subject = " ".join(data.get("subject", "").split())
@@ -685,7 +717,7 @@ def verify_frame():
     auto_mark_ended_classes()
 
     if request.is_json:
-        data = request.json
+        data = request.json or {}
         raw_image = data.get("image", "")
         camera_source = data.get("source", "webcam")
     else:
@@ -718,11 +750,11 @@ def verify_frame():
 
     conn = get_db()
     existing = conn.execute(
-        "SELECT id FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
+        "SELECT id, status FROM attendance_logs WHERE student_id = ? AND subject = ? AND date_str = ?",
         (verified_student["student_id"], subject, date_str),
     ).fetchone()
 
-    if existing:
+    if existing and existing["status"] != "ABSENT":
         conn.close()
         publish_scan_telemetry(
             "ALREADY_LOGGED",
@@ -747,10 +779,17 @@ def verify_frame():
         subject_code,
         status=att_status,
     )
-    conn.execute("""
-        INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (verified_student["student_id"], verified_student["full_name"], subject_code or "", subject, att_status, date_str, time_str, proof_rel))
+    if existing and existing["status"] == "ABSENT":
+        conn.execute("""
+            UPDATE attendance_logs
+            SET subject_code = ?, status = ?, time_str = ?, proof_image = ?
+            WHERE id = ?
+        """, (subject_code or "", att_status, time_str, proof_rel, existing["id"]))
+    else:
+        conn.execute("""
+            INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (verified_student["student_id"], verified_student["full_name"], subject_code or "", subject, att_status, date_str, time_str, proof_rel))
 
     if proof_rel and sd_target:
         queue_sd_sync(conn, "DOWNLOAD_FILE", sd_target, local_rel_path=f"captured_proofs/{proof_rel}")
@@ -797,33 +836,10 @@ def delete_single_log(log_id):
     return jsonify({"success": True})
 
 
-@app.route("/api/logs/clear", methods=["DELETE"])
-def clear_logs():
-    conn = get_db()
-    rows = conn.execute("SELECT date_str, subject_code, subject, proof_image FROM attendance_logs").fetchall()
-    affected_csvs = set()
-
-    for row in rows:
-        affected_csvs.add((row["date_str"], row["subject_code"], row["subject"]))
-        if row["proof_image"]:
-            proof_path = os.path.join("captured_proofs", row["proof_image"])
-            if os.path.exists(proof_path):
-                os.remove(proof_path)
-            sd_target = proof_rel_to_sd_path(row["proof_image"])
-            if sd_target:
-                queue_sd_sync(conn, "DELETE_FILE", sd_target)
-
-    conn.execute("DELETE FROM attendance_logs")
-    for d_str, s_code, s_name in affected_csvs:
-        sync_daily_csv_both_ends(conn, d_str, subject_code=s_code, subject_name=s_name)
-
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True, "message": "All attendance logs cleared and synced."})
-
-
 @app.route("/api/export_csv", methods=["GET"])
 def export_csv():
+    auto_mark_ended_classes()
+
     subject_filter = request.args.get("subject", "").strip()
     date_filter = request.args.get("date", "").strip()
     student_filter = request.args.get("student_id", "").strip()
