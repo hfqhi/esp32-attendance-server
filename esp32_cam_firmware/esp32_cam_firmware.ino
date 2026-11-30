@@ -84,8 +84,8 @@ const unsigned long SYNC_INTERVAL_MS = 2200;
 const unsigned long RECONCILE_INTERVAL_MS = 20000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
 const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 650;
-const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1200;
-const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 3500;
+const unsigned long OFFLINE_CHECK_INTERVAL_MS = 1400;
+const unsigned long OFFLINE_SAVE_COOLDOWN_MS = 6500;
 const int MAX_OFFLINE_BUFFER_FILES = 60;
 
 // LCD & Buzzer Live State
@@ -95,9 +95,11 @@ String lcdLastRow2 = "";
 bool lcdAlertActive = false;
 unsigned long lcdAlertUntilMs = 0;
 int lastHandledScanSeq = -1;
-
-// Non-blocking Buzzer State Machine (matches working firmware)
-int buzzerRemainingBeeps = 0;
+String lastAlignHint = "";
+unsigned long lastAlignHintMs = 0;
+String latestTelemetryPrompt = "";
+unsigned long latestTelemetryPromptMs = 0;
+uint8_t lcdPromptPhase = 0;
 unsigned long buzzerOnMs = 0;
 unsigned long buzzerOffMs = 0;
 unsigned long buzzerNextToggleMs = 0;
@@ -335,6 +337,25 @@ void showLcdScanAlert(const String& row1, const String& row2, unsigned long hold
   writeLcdLines(row1, row2);
 }
 
+void showLcdAlignmentGuidance(const String& guidance) {
+  if (guidance.length() == 0) return;
+  unsigned long now = millis();
+  if (lcdAlertActive && (long)(now - lcdAlertUntilMs) < 0) return;
+  if (guidance == lastAlignHint && (now - lastAlignHintMs) < 1200) return;
+  lastAlignHint = guidance;
+  lastAlignHintMs = now;
+  writeLcdLines("Scan Face Here", guidance);
+}
+
+void showLcdScannerPrompt(const String& prompt) {
+  if (prompt.length() == 0) return;
+  unsigned long now = millis();
+  if (lcdAlertActive && (long)(now - lcdAlertUntilMs) < 0) return;
+  latestTelemetryPrompt = prompt;
+  latestTelemetryPromptMs = now;
+  writeLcdLines("Scan Face Here", prompt);
+}
+
 void handleScanFeedback(const String& status, const String& studentName, const String& subjectCode, const String& attStatus) {
   if (status.length() == 0 || status == "NO_FACE" || status == "IDLE" || status == "ERROR") return;
 
@@ -432,20 +453,29 @@ void refreshIdleLcdDisplay() {
     }
   }
 
+  unsigned long now = millis();
+  if (latestTelemetryPrompt.length() > 0 && (now - latestTelemetryPromptMs) < 1800) {
+    writeLcdLines("Scan Face Here", latestTelemetryPrompt);
+    return;
+  }
+
   String dateIso, timeFile, lcdLine2;
   readClockSnapshot(dateIso, timeFile, lcdLine2);
-  String topRow = serverReachable ? currentClassStatus : "Offline Scanner";
-  writeLcdLines(topRow, lcdLine2);
-}
+  lcdPromptPhase = (lcdPromptPhase + 1) % 3;
 
-void ensureParentDirs(const String& filePath) {
-  int slashIdx = 1;
-  while ((slashIdx = filePath.indexOf('/', slashIdx)) != -1) {
-    String subDir = filePath.substring(0, slashIdx);
-    if (subDir.length() > 0 && !SD_MMC.exists(subDir)) {
-      SD_MMC.mkdir(subDir);
+  if (!serverReachable) {
+    if (lcdPromptPhase == 1) {
+      writeLcdLines("Scan Face Here", "Offline Save SD");
+    } else {
+      writeLcdLines("Offline Scanner", lcdLine2);
     }
-    slashIdx++;
+    return;
+  }
+
+  if (lcdPromptPhase == 1) {
+    writeLcdLines("Scan Face Here", "Look at Camera");
+  } else {
+    writeLcdLines(currentClassStatus, lcdLine2);
   }
 }
 
@@ -474,8 +504,8 @@ String urlEncodeParam(const String& str) {
 // ==========================================
 // 6. SCENE ACTIVITY GATE (OFFLINE BUFFERING)
 // ==========================================
-bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 8, float minSizeRatio = 0.05f) {
-  if (!fb || fb->len < 1500) return false;
+bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 16, float minSizeRatio = 0.09f) {
+  if (!fb || fb->len < 2048) return false;
 
   long lenDiff = abs((long)fb->len - (long)prevFrameLen);
   bool sizeChanged = (prevFrameLen > 0) && (lenDiff > (long)(prevFrameLen * minSizeRatio));
@@ -490,7 +520,7 @@ bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 8, float minSizeRatio
     size_t idx = 256 + i * step;
     if (idx >= fb->len) idx = fb->len - 1;
     currSample[i] = fb->buf[idx];
-    if (abs((int)currSample[i] - (int)prevSample[i]) > 18) {
+    if (abs((int)currSample[i] - (int)prevSample[i]) > 22) {
       diffCount++;
     }
     prevSample[i] = currSample[i];
@@ -498,8 +528,16 @@ bool hasSceneActivity(camera_fb_t* fb, int minDiffPixels = 8, float minSizeRatio
   bool firstRun = (prevFrameLen == 0);
   prevFrameLen = fb->len;
 
-  if (firstRun) return true;
+  if (firstRun) return false;
   return sizeChanged || (diffCount >= minDiffPixels);
+}
+    prevSample[i] = currSample[i];
+  }
+  bool firstRun = (prevFrameLen == 0);
+  prevFrameLen = fb->len;
+
+  if (firstRun) return false;
+  return sizeChanged && (diffCount >= minDiffPixels);
 }
 
 // ==========================================
@@ -718,6 +756,7 @@ void runAutonomousServerScan() {
       String stuName   = doc["student_name"] | "";
       String subjCode  = doc["subject_code"] | "";
       String attStatus = doc["attendance_status"] | status;
+      String alignHint = doc["alignment_hint"] | "";
 
       bool isNewEvent = true;
       if (scanSeq >= 0) {
@@ -738,6 +777,8 @@ void runAutonomousServerScan() {
 
       if (isNewEvent && status != "NO_FACE" && status != "ERROR" && status.length() > 0) {
         handleScanFeedback(status, stuName, subjCode, attStatus);
+      } else if (status == "NO_FACE" && alignHint.length() > 0) {
+        showLcdAlignmentGuidance(alignHint);
       }
     }
   } else {
@@ -776,6 +817,11 @@ void pollFastTelemetry() {
 
       JsonObject lastScan = doc["last_scan"];
       if (!lastScan.isNull()) {
+        const char* scanPrompt = lastScan["prompt"] | "";
+        if (strlen(scanPrompt) > 0) {
+          showLcdScannerPrompt(String(scanPrompt));
+        }
+
         int seq = lastScan["seq"] | 0;
         if (seq < lastHandledScanSeq) {
           lastHandledScanSeq = 0;
@@ -1135,7 +1181,7 @@ void loop() {
     lastOfflineCheckMs = millis();
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) {
-      if (hasSceneActivity(fb, 8, 0.05f)) {
+      if (hasSceneActivity(fb, 16, 0.09f)) {
         String dateIso, timeFile, lcdLine2;
         readClockSnapshot(dateIso, timeFile, lcdLine2);
         bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
