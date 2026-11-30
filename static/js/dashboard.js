@@ -451,7 +451,6 @@ async function loadDashboardData() {
 
   const uniqueSubjects = getUniqueSubjectCatalog();
 
-  // Populate Logs Subject Filter
   const filterSubSel = document.getElementById("filterSubject");
   const prevFilterSub = filterSubSel.value;
   filterSubSel.innerHTML = `<option value="">All Subjects</option>`;
@@ -460,7 +459,6 @@ async function loadDashboardData() {
   });
   filterSubSel.value = uniqueSubjects.has(prevFilterSub) ? prevFilterSub : "";
 
-  // Populate Recent Scans Subject Filter
   const recentSubSel = document.getElementById("recentScansSubject");
   if (recentSubSel) {
     const prevRecentSub = recentSubSel.value;
@@ -471,7 +469,6 @@ async function loadDashboardData() {
     recentSubSel.value = uniqueSubjects.has(prevRecentSub) ? prevRecentSub : "";
   }
 
-  // Populate Enrolled Faces Subject Filter
   const enrollSubFilter = document.getElementById("enrollSubjectFilter");
   if (enrollSubFilter) {
     const prevEnrollSub = enrollSubFilter.value;
@@ -484,7 +481,6 @@ async function loadDashboardData() {
       : "";
   }
 
-  // Preserve checked subjects in Enroll form across background refreshes
   if (!editingStudentOriginalId) {
     const currentlyChecked = getSelectedEnrollSubjects();
     renderEnrollSubjectsChecklist(currentlyChecked);
@@ -547,24 +543,41 @@ function renderStudentsTable() {
 
         const subjBadges =
           (s.subjects || []).length > 0
-            ? (s.subjects || [])
-                .map(
-                  (sub) =>
-                    `<span class="inline-block px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">${sub.subject_code || sub.subject}</span>`,
-                )
-                .join(" ")
+            ? (() => {
+                const maxChips = 3;
+                const shown = (s.subjects || []).slice(0, maxChips);
+                const extra = (s.subjects || []).length - shown.length;
+                const chipsHtml = shown
+                  .map(
+                    (sub) =>
+                      `<span class="inline-block px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">${sub.subject_code || sub.subject}</span>`,
+                  )
+                  .join(" ");
+                const moreHtml =
+                  extra > 0
+                    ? `<span title="${(s.subjects || [])
+                        .slice(maxChips)
+                        .map((sub) => sub.subject_code || sub.subject)
+                        .join(
+                          ", ",
+                        )}" class="inline-block px-1.5 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">+${extra}</span>`
+                    : "";
+                return `${chipsHtml} ${moreHtml}`;
+              })()
             : `<span class="text-xs text-slate-500">None assigned</span>`;
 
         return `
       <tr class="${rowBg} transition">
-        <td class="py-2.5 px-4 ${edgeAccent}">${avatarHtml}</td>
-        <td class="py-3 px-4 font-mono text-xs text-sky-300">${s.student_id}</td>
-        <td class="py-3 px-4">
-          <div class="font-medium text-slate-100">${s.full_name}</div>
-          <div class="text-[11px] text-slate-400">${s.section}</div>
+        <td class="py-3 px-4 ${edgeAccent}">
+          <div class="flex items-center gap-3 min-w-0">
+            ${avatarHtml}
+            <div class="min-w-0">
+              <div class="font-medium text-slate-100 truncate">${s.full_name}</div>
+              <div class="font-mono text-[11px] text-slate-400 truncate">${s.student_id} • ${s.section}</div>
+            </div>
+          </div>
         </td>
-        <td class="py-3 px-4"><div class="flex flex-wrap gap-1">${subjBadges}</div></td>
-        <td class="py-3 px-4 text-xs text-slate-400">${s.created_at}</td>
+        <td class="py-3 px-4"><div class="flex flex-wrap items-center gap-1">${subjBadges}</div></td>
         <td class="py-3 px-4 text-right">
           <div class="inline-flex items-center justify-end gap-1">
             <button type="button" onclick="openStudentCalendar('${s.student_id}')" title="Attendance Calendar" aria-label="Attendance Calendar" class="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800 transition">
@@ -582,7 +595,7 @@ function renderStudentsTable() {
     `;
       })
       .join("") ||
-    `<tr><td colspan="6" class="py-6 px-4 text-center text-xs text-slate-500">${selectedSubj ? "No students enrolled in this subject." : "No enrolled students."}</td></tr>`;
+    `<tr><td colspan="3" class="py-6 px-4 text-center text-xs text-slate-500">${selectedSubj ? "No students enrolled in this subject." : "No enrolled students."}</td></tr>`;
 }
 
 // --- DAY-GROUPED SCHEDULES ---
@@ -687,6 +700,19 @@ function resetCalendarSelection() {
   }
 }
 
+function onLogDateScopeChange() {
+  const scope = document.getElementById("logDateScope").value;
+  const dateInput = document.getElementById("filterDate");
+  if (scope === "custom") {
+    if (!dateInput.value) dateInput.value = getTodayDateString();
+    dateInput.classList.remove("hidden");
+  } else {
+    dateInput.classList.add("hidden");
+  }
+  resetCalendarSelection();
+  refreshLogsDisplay();
+}
+
 function onLogSubjectFilterChange() {
   syncLogStudentDropdown(true);
   resetCalendarSelection();
@@ -698,15 +724,21 @@ function onFilterChange() {
   refreshLogsDisplay();
 }
 
-function onLogDateScopeChange() {
-  const scope = document.getElementById("logDateScope").value;
+function resetLogFilters() {
+  const scopeEl = document.getElementById("logDateScope");
   const dateInput = document.getElementById("filterDate");
-  if (scope === "custom") {
-    if (!dateInput.value) dateInput.value = getTodayDateString();
-    dateInput.classList.remove("hidden");
-  } else {
+  const subSel = document.getElementById("filterSubject");
+  const stuSel = document.getElementById("filterStudent");
+
+  if (scopeEl) scopeEl.value = "today";
+  if (dateInput) {
+    dateInput.value = "";
     dateInput.classList.add("hidden");
   }
+  if (subSel) subSel.value = "";
+  syncLogStudentDropdown(false);
+  if (stuSel) stuSel.value = "";
+
   resetCalendarSelection();
   refreshLogsDisplay();
 }
