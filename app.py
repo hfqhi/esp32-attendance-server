@@ -26,6 +26,7 @@ from database import (
 from face_engine import (
     extract_face_feature,
     identify_offline_face,
+    invalidate_embedding_cache,
     reset_scanner_cache,
     sanitize_slug,
     save_proof_snapshot,
@@ -35,12 +36,21 @@ from face_engine import (
 
 app = Flask(__name__)
 init_db()
-auto_mark_ended_classes()
+auto_mark_ended_classes(force=True)
 
 esp32_node = {
     "ip": None,
     "last_seen": 0.0,
 }
+
+dashboard_webcam_state = {
+    "active": False,
+    "last_seen": 0.0,
+}
+
+
+def is_dashboard_webcam_active():
+    return bool(dashboard_webcam_state["active"] and (time.time() - dashboard_webcam_state["last_seen"]) < 10.0)
 
 latest_scan_telemetry = {
     "seq": 0,
@@ -144,7 +154,15 @@ def serve_proof_image(filename):
 
 @app.route("/api/reset_scanner", methods=["POST"])
 def reset_scanner():
-    reset_scanner_cache()
+    data = request.get_json(silent=True) or {}
+    source = data.get("source")
+    if source == "webcam" or data.get("webcam_active") is False:
+        dashboard_webcam_state["active"] = False
+        dashboard_webcam_state["last_seen"] = 0.0
+    elif data.get("webcam_active") is True:
+        dashboard_webcam_state["active"] = True
+        dashboard_webcam_state["last_seen"] = time.time()
+    reset_scanner_cache(source=source)
     latest_scan_telemetry["prompt"] = ""
     latest_scan_telemetry["prompt_ts"] = 0.0
     latest_scan_telemetry["timestamp"] = time.time()
@@ -172,6 +190,7 @@ def register_esp32():
         "ip": ip_addr,
         "pending_sync": pending_count,
         "class_status": build_lcd_class_status(),
+        "pause_autonomous": is_dashboard_webcam_active(),
         "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
 
@@ -211,7 +230,7 @@ def get_reconcile_manifest():
     auto_mark_ended_classes()
 
     conn = get_db()
-    csv_rels = rebuild_all_daily_csvs(conn)
+    csv_rels = rebuild_all_daily_csvs(conn, only_missing=True)
     log_rows = conn.execute("SELECT proof_image FROM attendance_logs WHERE proof_image != ''").fetchall()
     conn.commit()
     conn.close()
@@ -258,6 +277,7 @@ def get_esp32_telemetry():
         latest_scan_telemetry["prompt_ts"] = 0.0
     return jsonify({
         "class_status": build_lcd_class_status(),
+        "pause_autonomous": is_dashboard_webcam_active(),
         "last_scan": latest_scan_telemetry,
     })
 
@@ -539,6 +559,7 @@ def enroll_student():
 
     conn.commit()
     conn.close()
+    invalidate_embedding_cache()
 
     return jsonify({"success": True, "message": f"{full_name} ({student_id}) enrolled."})
 
@@ -684,6 +705,7 @@ def update_student(original_id):
 
     conn.commit()
     conn.close()
+    invalidate_embedding_cache()
     return jsonify({"success": True, "message": f"Updated {full_name} ({new_id})."})
 
 
@@ -703,6 +725,7 @@ def delete_student(student_id):
         conn.execute("DELETE FROM student_subjects WHERE student_id = ?", (student_id,))
         conn.execute("DELETE FROM students WHERE student_id = ?", (student_id,))
         conn.commit()
+        invalidate_embedding_cache()
     conn.close()
     return jsonify({"success": True})
 
@@ -728,7 +751,7 @@ def add_schedule():
     )
     conn.commit()
     conn.close()
-    auto_mark_ended_classes()
+    auto_mark_ended_classes(force=True)
     return jsonify({"success": True, "message": f"Added {subject_code} ({day_of_week})."})
 
 
@@ -773,7 +796,7 @@ def update_schedule(sched_id):
 
     conn.commit()
     conn.close()
-    auto_mark_ended_classes()
+    auto_mark_ended_classes(force=True)
     return jsonify({"success": True, "message": f"Updated {subject_code} ({day_of_week})."})
 
 
@@ -802,7 +825,12 @@ def verify_frame():
     else:
         raw_image = request.data
         camera_source = request.headers.get("X-Camera-Source", "esp32")
-        esp32_node["last_seen"] = time.time()
+        if camera_source == "esp32":
+            esp32_node["last_seen"] = time.time()
+
+    if camera_source == "webcam":
+        dashboard_webcam_state["active"] = True
+        dashboard_webcam_state["last_seen"] = time.time()
 
     class_status_label = build_lcd_class_status()
     pending_response, verified_student, raw_frame = verify_instant_presence(raw_image, source=camera_source)
@@ -1019,4 +1047,4 @@ def export_csv():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)

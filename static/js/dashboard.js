@@ -10,6 +10,8 @@ let logViewMode = "table";
 let calYear = new Date().getFullYear();
 let calMonth = new Date().getMonth();
 let selectedCalendarDate = "";
+let lastCalendarRenderSignature = "";
+let calendarDelegationBound = false;
 
 let activeProofGallery = [];
 let activeProofGalleryIndex = 0;
@@ -432,8 +434,15 @@ function getSelectedEnrollSubjects() {
 }
 
 async function loadDashboardData() {
-  const res = await fetch("/api/dashboard_data");
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch("/api/dashboard_data", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+  } catch (_) {
+    updateActiveClassHeader("Server Offline • Local Mode");
+    return;
+  }
 
   cachedLogs = data.logs;
   cachedStudents = data.students;
@@ -694,6 +703,7 @@ function renderDayGroupedSchedules() {
 // --- ATTENDANCE LOGS ---
 function resetCalendarSelection() {
   selectedCalendarDate = "";
+  updateCalendarSelectedCellHighlight("");
   const detailBox = document.getElementById("calendarDayDetail");
   if (detailBox) {
     detailBox.textContent = "Click a date above to view attendance details.";
@@ -902,7 +912,38 @@ async function deleteSingleLog(logId) {
   loadDashboardData();
 }
 
+function ensureCalendarClickDelegation() {
+  if (calendarDelegationBound) return;
+  const gridBody = document.getElementById("calendarGridBody");
+  if (!gridBody) return;
+  calendarDelegationBound = true;
+  gridBody.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    const cell = e.target.closest("[data-date]");
+    if (!cell) return;
+    inspectCalendarDate(cell.dataset.date);
+  });
+}
+
+function updateCalendarSelectedCellHighlight(dateKey) {
+  const gridBody = document.getElementById("calendarGridBody");
+  if (!gridBody) return;
+  gridBody.querySelectorAll("[data-date]").forEach((cell) => {
+    const isSel = cell.dataset.date === dateKey;
+    const inMonth = cell.dataset.inMonth === "1";
+    cell.classList.remove("bg-sky-500/15", "ring-1", "ring-inset", "ring-sky-400/60", "bg-slate-950/40", "bg-slate-900/40", "opacity-45");
+    if (isSel) {
+      cell.classList.add("bg-sky-500/15", "ring-1", "ring-inset", "ring-sky-400/60");
+    } else if (inMonth) {
+      cell.classList.add("bg-slate-950/40");
+    } else {
+      cell.classList.add("bg-slate-900/40", "opacity-45");
+    }
+  });
+}
+
 function renderAttendanceCalendar(filteredLogs) {
+  ensureCalendarClickDelegation();
   const monthNames = [
     "January",
     "February",
@@ -945,6 +986,17 @@ function renderAttendanceCalendar(filteredLogs) {
   const singleStudentSelected = Boolean(
     document.getElementById("filterStudent").value,
   );
+  const stuVal = document.getElementById("filterStudent").value;
+  const subVal = document.getElementById("filterSubject").value;
+  const scopeVal = document.getElementById("logDateScope").value;
+  const latestLogId = calendarSourceLogs.length > 0 ? calendarSourceLogs[0].id : 0;
+  const calSig = `${calYear}-${calMonth}|${scopeVal}|${stuVal}|${subVal}|${calendarSourceLogs.length}|${latestLogId}`;
+  if (calSig === lastCalendarRenderSignature && document.getElementById("calendarGridBody").children.length > 0) {
+    updateCalendarSelectedCellHighlight(selectedCalendarDate);
+    return;
+  }
+  lastCalendarRenderSignature = calSig;
+
   let html = "";
 
   for (let week = 0; week < 6; week++) {
@@ -1010,7 +1062,7 @@ function renderAttendanceCalendar(filteredLogs) {
           : "";
 
       html += `
-        <div onclick="inspectCalendarDate('${dateKey}')" class="min-h-[96px] p-1.5 border-r last:border-r-0 border-slate-800/80 cursor-pointer transition hover:bg-slate-800/50 ${cellStateBg}">
+        <div data-date="${dateKey}" data-in-month="${inCurrentMonth ? "1" : "0"}" class="min-h-[96px] p-1.5 border-r last:border-r-0 border-slate-800/80 cursor-pointer hover:bg-slate-800/50 ${cellStateBg}">
           <div class="flex justify-between items-center mb-1">
             <span class="text-xs font-semibold ${isToday ? "px-1.5 py-0.5 rounded bg-sky-500 text-slate-950" : "text-slate-300"}">${cellDate.getDate()}</span>
             ${dayProofBtn}
@@ -1027,6 +1079,7 @@ function renderAttendanceCalendar(filteredLogs) {
 
 function inspectCalendarDate(dateKey) {
   selectedCalendarDate = dateKey;
+  updateCalendarSelectedCellHighlight(dateKey);
   const stuFilter = document.getElementById("filterStudent").value;
   const subFilter = document.getElementById("filterSubject").value;
   const filtered = cachedLogs.filter((l) => {
@@ -1102,16 +1155,13 @@ function jumpCalendarToday() {
 
 function openStudentCalendar(studentId) {
   resetCalendarSelection();
+  document.getElementById("logDateScope").value = "all";
+  document.getElementById("filterDate").classList.add("hidden");
+  document.getElementById("filterSubject").value = "";
+  syncLogStudentDropdown(false);
+  document.getElementById("filterStudent").value = studentId;
   switchTab("logs");
-  setTimeout(() => {
-    document.getElementById("logDateScope").value = "all";
-    document.getElementById("filterDate").classList.add("hidden");
-    document.getElementById("filterSubject").value = "";
-    syncLogStudentDropdown(false);
-    document.getElementById("filterStudent").value = studentId;
-    resetCalendarSelection();
-    setLogViewMode("calendar");
-  }, 100);
+  setLogViewMode("calendar");
 }
 
 function badgeClass(status) {

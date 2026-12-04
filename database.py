@@ -1,7 +1,13 @@
 import csv
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
+
+_auto_mark_lock = threading.Lock()
+_last_auto_mark_ts = 0.0
+AUTO_MARK_THROTTLE_SEC = 45.0
 
 DB_PATH = "attendance.db"
 
@@ -357,17 +363,42 @@ def sync_daily_csv_both_ends(conn, date_str, subject_code="", subject_name=""):
     return generated_rel_paths
 
 
-def rebuild_all_daily_csvs(conn):
-    """Rebuilds all local daily CSVs from SQLite so SD reconciliation has complete files."""
+def rebuild_all_daily_csvs(conn, only_missing=False):
+    """Rebuilds local daily CSVs from SQLite (or only missing ones) so SD reconciliation has complete files."""
     pairs = conn.execute("SELECT DISTINCT date_str, subject_code, subject FROM attendance_logs").fetchall()
     all_paths = []
     for p in pairs:
+        if only_missing:
+            date_folder = sanitize_db_slug(p["date_str"], "Unknown_Date")
+            s_code = p["subject_code"] or ""
+            s_name = p["subject"] or ""
+            subj_label = f"{s_code}_{s_name}" if s_code and s_name else (s_code or s_name or "General")
+            subj_folder = sanitize_db_slug(subj_label, "General")
+            csv_filename = f"{date_folder}_{subj_folder}_Attendance.csv"
+            local_rel_path = f"attendance_logs/{date_folder}/{subj_folder}/{csv_filename}"
+            if os.path.exists(local_rel_path):
+                all_paths.append(local_rel_path)
+                continue
         all_paths.extend(sync_daily_csv_both_ends(conn, p["date_str"], p["subject_code"], p["subject"]))
     return all_paths
 
 
-def auto_mark_ended_classes():
+def auto_mark_ended_classes(force=False):
     """Marks enrolled students ABSENT for ended scheduled classes today and across recent past days."""
+    global _last_auto_mark_ts
+    now_mono = time.monotonic()
+    if not force and (now_mono - _last_auto_mark_ts) < AUTO_MARK_THROTTLE_SEC:
+        return
+
+    with _auto_mark_lock:
+        now_mono = time.monotonic()
+        if not force and (now_mono - _last_auto_mark_ts) < AUTO_MARK_THROTTLE_SEC:
+            return
+        _last_auto_mark_ts = now_mono
+        _run_auto_mark_ended_classes()
+
+
+def _run_auto_mark_ended_classes():
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M")
@@ -392,6 +423,13 @@ def auto_mark_ended_classes():
 
     updated_pairs = set()
 
+    earliest_date = (now - timedelta(days=14)).strftime("%Y-%m-%d")
+    existing_rows = conn.execute(
+        "SELECT student_id, LOWER(subject) AS subj_lower, date_str FROM attendance_logs WHERE date_str >= ?",
+        (earliest_date,),
+    ).fetchall()
+    existing_set = {(r["student_id"], r["subj_lower"], r["date_str"]) for r in existing_rows}
+
     # Check today + up to 14 prior days in case server was offline when classes ended
     for offset in range(0, 15):
         check_dt = now - timedelta(days=offset)
@@ -412,12 +450,8 @@ def auto_mark_ended_classes():
             end_12h = datetime.strptime(sched["end_time"], "%H:%M").strftime("%I:%M:%S %p")
 
             for stu_id, stu_name in stu_list:
-                exists = conn.execute(
-                    "SELECT 1 FROM attendance_logs WHERE student_id = ? AND LOWER(subject) = ? AND date_str = ?",
-                    (stu_id, subj_key, date_str),
-                ).fetchone()
-
-                if not exists:
+                if (stu_id, subj_key, date_str) not in existing_set:
+                    existing_set.add((stu_id, subj_key, date_str))
                     conn.execute("""
                         INSERT INTO attendance_logs (student_id, full_name, subject_code, subject, status, date_str, time_str, proof_image)
                         VALUES (?, ?, ?, ?, 'ABSENT', ?, ?, '')

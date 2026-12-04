@@ -81,10 +81,16 @@ function updateLcdBanner(statusKey, message) {
   tagEl.textContent = theme.tag;
 }
 
-function resetBackendScannerCache() {
-  fetch("/api/reset_scanner", { method: "POST", keepalive: true }).catch(
-    () => {},
-  );
+function resetBackendScannerCache(source = null, webcamActive = null) {
+  const payload = {};
+  if (source !== null) payload.source = source;
+  if (webcamActive !== null) payload.webcam_active = webcamActive;
+  fetch("/api/reset_scanner", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(() => {});
 }
 
 function updateEsp32CameraStatus(statusObj) {
@@ -227,7 +233,7 @@ async function populateCameraList() {
 
 function onCameraDeviceChange() {
   selectedCameraId = document.getElementById("cameraDeviceSelect").value;
-  resetBackendScannerCache();
+  resetBackendScannerCache(selectedCameraId === "esp32" ? "esp32" : "webcam", false);
   if (
     isScannerActive ||
     kioskStream ||
@@ -253,7 +259,7 @@ async function requestCameraPermission(target) {
     });
     probeStream.getTracks().forEach((t) => t.stop());
     setPermissionUI("granted", "Camera Ready");
-    await populateCameraList();
+    populateCameraList();
     if (target === "kiosk") startKioskStream();
     if (target === "enroll") startEnrollCamera();
   } catch (err) {
@@ -310,7 +316,7 @@ async function startKioskStream() {
   const btn = document.getElementById("toggleScanBtn");
 
   scannerSessionId++;
-  resetBackendScannerCache();
+  resetBackendScannerCache(selectedCameraId === "esp32" ? "esp32" : "webcam", selectedCameraId !== "esp32");
 
   if (selectedCameraId === "esp32") {
     if (!esp32Status.online || !esp32Status.stream_url) {
@@ -329,17 +335,23 @@ async function startKioskStream() {
     btn.className =
       "bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-4 py-1.5 rounded-lg shadow-sm transition";
     updateLcdBanner("NO_FACE", "ESP32-CAM Active — Center Face in Frame");
-    scanInterval = setInterval(captureAndVerifyFrame, 360);
+    scheduleNextVerify(60);
     return;
   }
 
   const videoConstraints = selectedCameraId
     ? {
-        deviceId: { exact: selectedCameraId },
+        deviceId: { ideal: selectedCameraId },
         width: { ideal: 640 },
         height: { ideal: 480 },
+        frameRate: { ideal: 30 },
       }
-    : { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } };
+    : {
+        facingMode: "user",
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 },
+      };
 
   try {
     kioskStream = await navigator.mediaDevices.getUserMedia({
@@ -356,13 +368,13 @@ async function startKioskStream() {
     placeholder.classList.add("hidden");
     faceGuide.classList.remove("hidden");
     setPermissionUI("granted", "Camera Ready");
-    await populateCameraList();
+    populateCameraList();
 
     btn.textContent = "Stop Scanner";
     btn.className =
       "bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-4 py-1.5 rounded-lg shadow-sm transition";
     updateLcdBanner("NO_FACE", "Center Face in Frame");
-    scanInterval = setInterval(captureAndVerifyFrame, 380);
+    scheduleNextVerify(60);
   } catch (err) {
     handleCameraError(err, "kiosk");
   }
@@ -381,7 +393,7 @@ function stopKioskStream() {
   }
 
   if (scanInterval) {
-    clearInterval(scanInterval);
+    clearTimeout(scanInterval);
     scanInterval = null;
   }
   if (kioskStream) {
@@ -463,6 +475,62 @@ async function captureCurrentFrameBase64(target) {
   return canvas.toDataURL("image/jpeg", 0.85);
 }
 
+async function captureCurrentFrameBlob(target) {
+  const isEsp = selectedCameraId === "esp32";
+  if (isEsp) {
+    const img = document.getElementById(
+      target === "kiosk" ? "kioskEspImg" : "enrollEspImg",
+    );
+    const canvas = document.getElementById(
+      target === "kiosk" ? "kioskCanvas" : "enrollCanvas",
+    );
+    if (img && img.complete && img.naturalWidth) {
+      try {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.78),
+        );
+        if (blob) return blob;
+      } catch (_) {}
+    }
+    const res = await fetch(`/api/esp32/proxy_capture?t=${Date.now()}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.blob();
+  }
+
+  const video = document.getElementById(
+    target === "kiosk" ? "kioskVideo" : "enrollVideo",
+  );
+  const canvas = document.getElementById(
+    target === "kiosk" ? "kioskCanvas" : "enrollCanvas",
+  );
+  if (!video || video.readyState < 2) return null;
+
+  const srcW = video.videoWidth || 640;
+  const srcH = video.videoHeight || 480;
+  const maxW = 480;
+  const scale = srcW > maxW ? maxW / srcW : 1;
+  canvas.width = Math.round(srcW * scale);
+  canvas.height = Math.round(srcH * scale);
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  return await new Promise((resolve) =>
+    canvas.toBlob(resolve, "image/jpeg", 0.72),
+  );
+}
+
+function scheduleNextVerify(delayMs = 100) {
+  if (scanInterval) {
+    clearTimeout(scanInterval);
+    scanInterval = null;
+  }
+  if (!isScannerActive) return;
+  scanInterval = setTimeout(captureAndVerifyFrame, delayMs);
+}
+
 async function captureAndVerifyFrame() {
   if (!isScannerActive || isVerifyingFrame) return;
   isVerifyingFrame = true;
@@ -471,9 +539,9 @@ async function captureAndVerifyFrame() {
 
   try {
     const isEsp = selectedCameraId === "esp32";
-    const imageBase64 = await captureCurrentFrameBase64("kiosk");
+    const imageBlob = await captureCurrentFrameBlob("kiosk");
     if (
-      !imageBase64 ||
+      !imageBlob ||
       !isScannerActive ||
       currentSession !== scannerSessionId
     ) {
@@ -482,12 +550,12 @@ async function captureAndVerifyFrame() {
 
     const res = await fetch("/api/verify_frame", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "image/jpeg",
+        "X-Camera-Source": isEsp ? "esp32" : "webcam",
+      },
       signal: activeVerifyAbortController.signal,
-      body: JSON.stringify({
-        image: imageBase64,
-        source: isEsp ? "esp32" : "webcam",
-      }),
+      body: imageBlob,
     });
     const data = await res.json();
 
@@ -510,6 +578,9 @@ async function captureAndVerifyFrame() {
   } finally {
     activeVerifyAbortController = null;
     isVerifyingFrame = false;
+    if (isScannerActive && currentSession === scannerSessionId) {
+      scheduleNextVerify(100);
+    }
   }
 }
 
@@ -535,11 +606,17 @@ async function startEnrollCamera() {
 
   const videoConstraints = selectedCameraId
     ? {
-        deviceId: { exact: selectedCameraId },
+        deviceId: { ideal: selectedCameraId },
         width: { ideal: 640 },
         height: { ideal: 480 },
+        frameRate: { ideal: 30 },
       }
-    : { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } };
+    : {
+        facingMode: "user",
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 },
+      };
 
   try {
     enrollStream = await navigator.mediaDevices.getUserMedia({

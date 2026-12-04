@@ -1,6 +1,7 @@
 import base64
 import os
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -20,8 +21,55 @@ COSINE_THRESHOLD_WEBCAM = 0.43
 COSINE_THRESHOLD_ESP32 = 0.40
 SECOND_BEST_MARGIN = 0.045
 
-_presence_streak = {"student_id": None, "count": 0, "last_seen": 0.0}
-_unknown_streak = {"count": 0, "last_seen": 0.0}
+_streak_lock = threading.Lock()
+_presence_streaks = {
+    "webcam": {"student_id": None, "count": 0, "last_seen": 0.0},
+    "esp32": {"student_id": None, "count": 0, "last_seen": 0.0},
+}
+_unknown_streaks = {
+    "webcam": {"count": 0, "last_seen": 0.0},
+    "esp32": {"count": 0, "last_seen": 0.0},
+}
+
+_cv_lock = threading.Lock()
+_cache_lock = threading.Lock()
+_embedding_cache = {"loaded": False, "items": []}
+
+
+def _streak_key(source):
+    return "esp32" if source == "esp32" else "webcam"
+
+
+def invalidate_embedding_cache():
+    with _cache_lock:
+        _embedding_cache["loaded"] = False
+        _embedding_cache["items"] = []
+
+
+def _get_cached_embeddings():
+    with _cache_lock:
+        if _embedding_cache["loaded"]:
+            return list(_embedding_cache["items"])
+
+    conn = get_db()
+    students = conn.execute("SELECT * FROM students").fetchall()
+    conn.close()
+
+    items = []
+    for stu in students:
+        emb_path = os.path.join("enrolled_faces", stu["embedding_file"])
+        if not os.path.exists(emb_path):
+            continue
+        try:
+            stored_feat = np.load(emb_path)
+            items.append((dict(stu), stored_feat))
+        except Exception:
+            continue
+
+    with _cache_lock:
+        _embedding_cache["items"] = items
+        _embedding_cache["loaded"] = True
+    return list(items)
 
 
 def sanitize_slug(text, fallback="Unknown"):
@@ -144,21 +192,34 @@ def compute_face_alignment_guidance(face_box, frame_shape):
 
 def detect_faces(frame, source="webcam"):
     h, w, _ = frame.shape
+    scale = 1.0
+    det_frame = frame
+    if w > 640:
+        scale = 640.0 / float(w)
+        det_frame = cv2.resize(frame, (640, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+
+    dh, dw, _ = det_frame.shape
     min_score = 0.74 if source == "esp32" else 0.78
-    detector.setScoreThreshold(min_score)
-    detector.setInputSize((w, h))
-    _, faces = detector.detect(frame)
-    if faces is not None and len(faces) > 0:
-        return faces
 
-    if source == "esp32":
-        enhanced = normalize_frame_lighting(frame, source="esp32")
-        detector.setInputSize((w, h))
-        _, faces = detector.detect(enhanced)
-        if faces is not None and len(faces) > 0:
-            return faces
+    with _cv_lock:
+        detector.setScoreThreshold(min_score)
+        detector.setInputSize((dw, dh))
+        _, faces = detector.detect(det_frame)
 
-    return []
+        if (faces is None or len(faces) == 0) and source == "esp32":
+            enhanced = normalize_frame_lighting(det_frame, source="esp32")
+            detector.setInputSize((dw, dh))
+            _, faces = detector.detect(enhanced)
+
+    if faces is None or len(faces) == 0:
+        return []
+
+    if scale != 1.0:
+        inv = 1.0 / scale
+        scaled = faces.copy()
+        scaled[:, :14] *= inv
+        return scaled
+    return faces
 
 
 def is_live_face(frame, face_box, source="webcam"):
@@ -183,33 +244,29 @@ def is_live_face(frame, face_box, source="webcam"):
 
 def extract_embedding(frame, face_box, source="webcam"):
     proc_frame = normalize_frame_lighting(frame, source=source)
-    aligned = recognizer.alignCrop(proc_frame, face_box)
-    if aligned is None or aligned.size == 0:
-        return None
-    return recognizer.feature(aligned)
+    with _cv_lock:
+        aligned = recognizer.alignCrop(proc_frame, face_box)
+        if aligned is None or aligned.size == 0:
+            return None
+        return recognizer.feature(aligned)
 
 
 def match_enrolled_student(live_feature, source="webcam"):
-    conn = get_db()
-    students = conn.execute("SELECT * FROM students").fetchall()
-    conn.close()
+    cached_items = _get_cached_embeddings()
 
     best_student = None
     best_score = -1.0
     second_best_score = -1.0
 
-    for stu in students:
-        emb_path = os.path.join("enrolled_faces", stu["embedding_file"])
-        if not os.path.exists(emb_path):
-            continue
-        stored_feat = np.load(emb_path)
-        score = recognizer.match(live_feature, stored_feat, cv2.FaceRecognizerSF_FR_COSINE)
-        if score > best_score:
-            second_best_score = best_score
-            best_score = score
-            best_student = dict(stu)
-        elif score > second_best_score:
-            second_best_score = score
+    with _cv_lock:
+        for stu, stored_feat in cached_items:
+            score = recognizer.match(live_feature, stored_feat, cv2.FaceRecognizerSF_FR_COSINE)
+            if score > best_score:
+                second_best_score = best_score
+                best_score = score
+                best_student = stu
+            elif score > second_best_score:
+                second_best_score = score
 
     threshold = COSINE_THRESHOLD_ESP32 if source == "esp32" else COSINE_THRESHOLD_WEBCAM
     if best_student and best_score >= threshold:
@@ -234,18 +291,11 @@ def extract_face_feature(image_data, exclude_student_id=None, source="webcam"):
     if feat is None:
         return None, "Unable to align facial features. Try another photo."
 
-    conn = get_db()
-    students = conn.execute("SELECT student_id, full_name, embedding_file FROM students").fetchall()
-    conn.close()
-
-    for stu in students:
+    for stu, stored_feat in _get_cached_embeddings():
         if exclude_student_id and stu["student_id"] == exclude_student_id:
             continue
-        emb_path = os.path.join("enrolled_faces", stu["embedding_file"])
-        if not os.path.exists(emb_path):
-            continue
-        stored_feat = np.load(emb_path)
-        score = recognizer.match(feat, stored_feat, cv2.FaceRecognizerSF_FR_COSINE)
+        with _cv_lock:
+            score = recognizer.match(feat, stored_feat, cv2.FaceRecognizerSF_FR_COSINE)
         if score >= 0.52:
             return None, f"Face already registered to {stu['full_name']} ({stu['student_id']})."
 
@@ -269,9 +319,12 @@ def verify_instant_presence(image_data, source="webcam"):
     primary_face = max(faces, key=lambda f: float(f[2]) * float(f[3]))
     alignment_hint = compute_face_alignment_guidance(primary_face, frame.shape)
 
+    s_key = _streak_key(source)
+
     # Do not classify partial/off-center heads as UNKNOWN; guide user into the frame first
     if not is_face_well_framed(primary_face, frame.shape):
-        _unknown_streak["count"] = 0
+        with _streak_lock:
+            _unknown_streaks[s_key]["count"] = 0
         return {
             "status": "NO_FACE",
             "alignment_hint": alignment_hint,
@@ -280,7 +333,8 @@ def verify_instant_presence(image_data, source="webcam"):
 
     live_faces = [f for f in faces if is_live_face(frame, f, source=source)]
     if len(live_faces) == 0:
-        _unknown_streak["count"] = 0
+        with _streak_lock:
+            _unknown_streaks[s_key]["count"] = 0
         return {
             "status": "SPOOF",
             "alignment_hint": alignment_hint,
@@ -300,22 +354,27 @@ def verify_instant_presence(image_data, source="webcam"):
     now = time.time()
     student, sim = match_enrolled_student(feat, source=source)
     if student is None:
-        _presence_streak["count"] = 0
-        _presence_streak["student_id"] = None
-        if (now - _unknown_streak["last_seen"]) <= 2.5:
-            _unknown_streak["count"] += 1
-        else:
-            _unknown_streak["count"] = 1
-        _unknown_streak["last_seen"] = now
+        with _streak_lock:
+            p_streak = _presence_streaks[s_key]
+            u_streak = _unknown_streaks[s_key]
+            p_streak["count"] = 0
+            p_streak["student_id"] = None
+            if (now - u_streak["last_seen"]) <= 2.5:
+                u_streak["count"] += 1
+            else:
+                u_streak["count"] = 1
+            u_streak["last_seen"] = now
+            u_count = u_streak["count"]
 
-        if _unknown_streak["count"] < 3:
-            return {
-                "status": "NO_FACE",
-                "alignment_hint": "Hold Still...",
-                "message": "Hold Still...",
-            }, None, frame
+            if u_count < 3:
+                return {
+                    "status": "NO_FACE",
+                    "alignment_hint": "Hold Still...",
+                    "message": "Hold Still...",
+                }, None, frame
 
-        _unknown_streak["count"] = 0
+            u_streak["count"] = 0
+
         return {
             "status": "UNKNOWN",
             "alignment_hint": "",
@@ -323,27 +382,29 @@ def verify_instant_presence(image_data, source="webcam"):
         }, None, frame
 
     # Enrolled student matched — reset unknown counter and require 2 consecutive frames
-    _unknown_streak["count"] = 0
     sid = student["student_id"]
-    if (
-        _presence_streak["student_id"] == sid
-        and (now - _presence_streak["last_seen"]) <= 2.5
-    ):
-        _presence_streak["count"] += 1
-    else:
-        _presence_streak["count"] = 1
-    _presence_streak["student_id"] = sid
-    _presence_streak["last_seen"] = now
+    with _streak_lock:
+        p_streak = _presence_streaks[s_key]
+        u_streak = _unknown_streaks[s_key]
+        u_streak["count"] = 0
+        if p_streak["student_id"] == sid and (now - p_streak["last_seen"]) <= 2.5:
+            p_streak["count"] += 1
+        else:
+            p_streak["count"] = 1
+        p_streak["student_id"] = sid
+        p_streak["last_seen"] = now
+        p_count = p_streak["count"]
 
-    if _presence_streak["count"] < 2:
-        return {
-            "status": "NO_FACE",
-            "alignment_hint": "Hold Still...",
-            "message": f"{student['full_name']} - Hold Still...",
-        }, None, frame
+        if p_count < 2:
+            return {
+                "status": "NO_FACE",
+                "alignment_hint": "Hold Still...",
+                "message": f"{student['full_name']} - Hold Still...",
+            }, None, frame
 
-    _presence_streak["count"] = 0
-    _presence_streak["student_id"] = None
+        p_streak["count"] = 0
+        p_streak["student_id"] = None
+
     return None, student, frame
 
 
@@ -414,10 +475,13 @@ def save_reference_portrait(image_data, student_id, full_name):
     return filename
 
 
-def reset_scanner_cache():
+def reset_scanner_cache(source=None):
     """Clears transient consecutive-frame verification streaks when scanner stops or switches source."""
-    _presence_streak["student_id"] = None
-    _presence_streak["count"] = 0
-    _presence_streak["last_seen"] = 0.0
-    _unknown_streak["count"] = 0
-    _unknown_streak["last_seen"] = 0.0
+    keys = [_streak_key(source)] if source else ["webcam", "esp32"]
+    with _streak_lock:
+        for k in keys:
+            _presence_streaks[k]["student_id"] = None
+            _presence_streaks[k]["count"] = 0
+            _presence_streaks[k]["last_seen"] = 0.0
+            _unknown_streaks[k]["count"] = 0
+            _unknown_streaks[k]["last_seen"] = 0.0

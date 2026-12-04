@@ -4,7 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CPE-3B Attendance System</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static', filename='css/tailwind.min.css') }}"
+    />
     <link
       rel="stylesheet"
       href="{{ url_for('static', filename='css/style.css') }}"
@@ -45,10 +48,6 @@
             >
               CPE-3B Attendance System
             </h1>
-            <span
-              class="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wider bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 shrink-0"
-              >CPE-3B</span
-            >
           </div>
         </div>
 
@@ -531,10 +530,25 @@
             </h2>
             <button
               id="cancelEditStudentBtn"
+              type="button"
               onclick="resetStudentForm()"
-              class="hidden text-xs font-medium text-slate-300 hover:text-white px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 transition"
+              title="Cancel Edit"
+              aria-label="Cancel Edit"
+              class="hidden p-1.5 rounded-lg text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 transition"
             >
-              Cancel
+              <svg
+                class="w-4 h-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="2.2"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
             </button>
           </div>
 
@@ -697,10 +711,25 @@
             </h2>
             <button
               id="cancelEditSchedBtn"
+              type="button"
               onclick="resetScheduleForm()"
-              class="hidden text-xs font-medium text-slate-300 hover:text-white px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 transition"
+              title="Cancel Edit"
+              aria-label="Cancel Edit"
+              class="hidden p-1.5 rounded-lg text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 transition"
             >
-              Cancel
+              <svg
+                class="w-4 h-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="2.2"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
             </button>
           </div>
 

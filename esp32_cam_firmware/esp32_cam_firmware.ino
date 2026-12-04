@@ -14,11 +14,11 @@
 // ==========================================
 // 1. NETWORK & SERVER CONFIGURATION
 // ==========================================
-const char* WIFI_SSID     = "CutieNet";
-const char* WIFI_PASSWORD = "CutiePie@123";
+const char* WIFI_SSID     = "Fence";
+const char* WIFI_PASSWORD = "fishie123";
 
 // Replace 192.168.1.5 with your laptop's IPv4 address from `ipconfig`
-const char* SERVER_BASE   = "http://192.168.1.5:5000";
+const char* SERVER_BASE   = "http://10.59.235.236:5000";
 
 // Philippine Standard Time (UTC+8)
 const char* NTP_SERVER    = "pool.ntp.org";
@@ -63,7 +63,6 @@ const int   DAYLIGHT_OFF  = 0;
 WebServer camHttpServer(80);
 WiFiServer streamServer(81);
 WiFiClient streamClient;
-WiFiClient scanHttpClient;
 Preferences rtcPrefs;
 
 uint8_t lcdI2CAddr = 0;
@@ -71,7 +70,11 @@ bool lcdAvailable = false;
 bool buzzerAvailable = false;
 bool sdAvailable = false;
 bool serverReachable = false;
+bool serverWebcamActive = false;
 bool isFlushingOfflineBuffer = false;
+bool httpServersStarted = false;
+uint8_t serverFailStreak = 0;
+const uint8_t SERVER_FAIL_THRESHOLD = 3;
 
 unsigned long lastTelemetryMs = 0;
 unsigned long lastSyncMs = 0;
@@ -85,12 +88,13 @@ unsigned long lastOfflineFlushAttemptMs = 0;
 unsigned long lastNvsTimeSaveMs = 0;
 unsigned long lastStreamFrameOkMs = 0;
 unsigned long lastStreamPushMs = 0;
+unsigned long lastWifiReconnectMs = 0;
 bool ntpInitialized = false;
 
 const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 180;
 const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1500;
 const unsigned long SYNC_INTERVAL_MS = 2500;
-const unsigned long RECONCILE_INTERVAL_MS = 25000;
+const unsigned long RECONCILE_INTERVAL_MS = 60000;
 const unsigned long LCD_CLOCK_INTERVAL_MS = 1000;
 const unsigned long AUTONOMOUS_SCAN_INTERVAL_MS = 380;
 const unsigned long OFFLINE_CHECK_INTERVAL_MS = 500;
@@ -719,7 +723,7 @@ bool initCamera() {
 
   bool hasPsram = psramFound();
   if (hasPsram) {
-    config.frame_size   = FRAMESIZE_VGA;
+    config.frame_size   = FRAMESIZE_CIF;
     config.jpeg_quality = 14;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.fb_count     = 2;
@@ -749,9 +753,6 @@ bool initCamera() {
     if (s->id.PID == OV3660_PID) {
       s->set_brightness(s, 1);
       s->set_saturation(s, -2);
-    }
-    if (hasPsram) {
-      s->set_framesize(s, FRAMESIZE_CIF);
     }
     s->set_hmirror(s, 0);
     s->set_vflip(s, 0);
@@ -948,12 +949,29 @@ void flushAndDeleteOfflineBufferToServer() {
   keepFlashGroundedOff();
 }
 
+bool markServerSuccess() {
+  bool wasOffline = !serverReachable;
+  serverFailStreak = 0;
+  serverReachable = true;
+  return wasOffline;
+}
+
+void markServerFailure() {
+  if (serverFailStreak < SERVER_FAIL_THRESHOLD) {
+    serverFailStreak++;
+  }
+  if (serverFailStreak >= SERVER_FAIL_THRESHOLD) {
+    serverReachable = false;
+  }
+}
+
 // ==========================================
 // 9. AUTONOMOUS DIRECT SCANNER (WORKS WITHOUT WEB DASHBOARD)
 // ==========================================
 void runAutonomousServerScan() {
-  if (isFlushingOfflineBuffer) return;
+  if (isFlushingOfflineBuffer || serverWebcamActive) return;
   if (WiFi.status() != WL_CONNECTED) {
+    serverFailStreak = SERVER_FAIL_THRESHOLD;
     serverReachable = false;
     return;
   }
@@ -962,20 +980,18 @@ void runAutonomousServerScan() {
   if (!fb) return;
 
   HTTPClient http;
-  http.setReuse(true);
-  http.begin(scanHttpClient, String(SERVER_BASE) + "/api/verify_frame");
+  http.begin(String(SERVER_BASE) + "/api/verify_frame");
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("X-Camera-Source", "esp32");
-  http.setConnectTimeout(serverReachable ? 500 : 300);
-  http.setTimeout(serverReachable ? 1200 : 400);
+  http.setConnectTimeout(serverReachable ? 800 : 400);
+  http.setTimeout(serverReachable ? 1800 : 600);
 
   int code = http.POST(fb->buf, fb->len);
   String payload = (code == 200) ? http.getString() : "";
   http.end();
 
   if (code == 200) {
-    bool wasOffline = !serverReachable;
-    serverReachable = true;
+    bool wasOffline = markServerSuccess();
     if (wasOffline) {
       offlineSubjectPresent = false;
       emptyRoomFrameLen = 0;
@@ -1028,8 +1044,8 @@ void runAutonomousServerScan() {
       }
     }
   } else {
-    serverReachable = false;
-    if (sdAvailable && hasSubjectPresenceOffline(fb)) {
+    markServerFailure();
+    if (!serverReachable && sdAvailable && hasSubjectPresenceOffline(fb)) {
       String dateIso, timeFile, lcdLine2;
       readClockSnapshot(dateIso, timeFile, lcdLine2);
       bufferFrameOnlyWhenOffline(fb, dateIso, timeFile);
@@ -1046,22 +1062,23 @@ void runAutonomousServerScan() {
 void pollFastTelemetry() {
   if (isFlushingOfflineBuffer) return;
   if (WiFi.status() != WL_CONNECTED) {
+    serverFailStreak = SERVER_FAIL_THRESHOLD;
     serverReachable = false;
     return;
   }
 
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/telemetry");
-  http.setConnectTimeout(serverReachable ? 450 : 280);
-  http.setTimeout(serverReachable ? 450 : 280);
+  http.setConnectTimeout(serverReachable ? 800 : 400);
+  http.setTimeout(serverReachable ? 800 : 400);
 
   int code = http.GET();
   if (code == 200) {
-    bool wasOffline = !serverReachable;
-    serverReachable = true;
+    bool wasOffline = markServerSuccess();
 
     JsonDocument doc;
     if (!deserializeJson(doc, http.getString())) {
+      serverWebcamActive = doc["pause_autonomous"] | false;
       const char* clsStatus = doc["class_status"] | "";
       if (strlen(clsStatus) > 0) {
         currentClassStatus = String(clsStatus);
@@ -1099,7 +1116,7 @@ void pollFastTelemetry() {
     }
     return;
   } else {
-    serverReachable = false;
+    markServerFailure();
   }
 
   http.end();
@@ -1225,6 +1242,7 @@ void reconcileFullSdManifest() {
 
 bool sendHeartbeatToServer() {
   if (WiFi.status() != WL_CONNECTED) {
+    serverFailStreak = SERVER_FAIL_THRESHOLD;
     serverReachable = false;
     return false;
   }
@@ -1232,14 +1250,15 @@ bool sendHeartbeatToServer() {
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/esp32/register");
   http.addHeader("Content-Type", "application/json");
-  http.setConnectTimeout(serverReachable ? 600 : 300);
-  http.setTimeout(serverReachable ? 600 : 300);
+  http.setConnectTimeout(serverReachable ? 900 : 400);
+  http.setTimeout(serverReachable ? 1000 : 450);
 
   String body = "{\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   int code = http.POST(body);
   if (code == 200) {
     JsonDocument doc;
     if (!deserializeJson(doc, http.getString())) {
+      serverWebcamActive = doc["pause_autonomous"] | false;
       const char* clsStatus = doc["class_status"] | "";
       if (strlen(clsStatus) > 0) {
         currentClassStatus = String(clsStatus);
@@ -1252,8 +1271,12 @@ bool sendHeartbeatToServer() {
   }
   http.end();
 
-  bool wasOffline = !serverReachable;
-  serverReachable = (code == 200);
+  bool wasOffline = false;
+  if (code == 200) {
+    wasOffline = markServerSuccess();
+  } else {
+    markServerFailure();
+  }
 
   if (serverReachable) {
     // Always drain any buffered offline files whenever server is reachable
@@ -1289,7 +1312,7 @@ void serviceMjpegStream() {
     streamClient = streamServer.available();
     if (streamClient) {
       streamClient.setNoDelay(true);
-      streamClient.setTimeout(350);
+      streamClient.setTimeout(150);
       while (streamClient.available()) {
         streamClient.read();
       }
@@ -1314,13 +1337,27 @@ void serviceMjpegStream() {
       streamClient.print("\r\n");
       esp_camera_fb_return(fb);
       lastStreamPushMs = now;
-      if (written == 0 || (now - lastStreamFrameOkMs) > 2500) {
+      if (written != fb->len || (now - lastStreamFrameOkMs) > 2500) {
         streamClient.stop();
       } else {
         lastStreamFrameOkMs = now;
       }
     }
   }
+}
+
+void ensureNetworkServersStarted() {
+  if (httpServersStarted || WiFi.status() != WL_CONNECTED) return;
+  WiFi.setSleep(false);
+  camHttpServer.on("/capture", HTTP_GET, handleSingleCapture);
+  camHttpServer.begin();
+  streamServer.begin();
+  httpServersStarted = true;
+  if (!ntpInitialized) {
+    configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
+    ntpInitialized = true;
+  }
+  Serial.printf("[WIFI] HTTP & MJPEG servers ready at http://%s\n", WiFi.localIP().toString().c_str());
 }
 
 // ==========================================
@@ -1364,12 +1401,7 @@ void setup() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("\n[WIFI] Online at http://%s\n", WiFi.localIP().toString().c_str());
-    configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
-    ntpInitialized = true;
-
-    camHttpServer.on("/capture", HTTP_GET, handleSingleCapture);
-    camHttpServer.begin();
-    streamServer.begin();
+    ensureNetworkServersStarted();
 
     if (sendHeartbeatToServer()) {
       pollFastTelemetry();
@@ -1401,10 +1433,7 @@ void loop() {
   bool isStreamingLive = false;
 
   if (WiFi.status() == WL_CONNECTED) {
-    if (!ntpInitialized) {
-      configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
-      ntpInitialized = true;
-    }
+    ensureNetworkServersStarted();
 
     camHttpServer.handleClient();
     serviceMjpegStream();
@@ -1422,25 +1451,30 @@ void loop() {
 
     if (millis() - lastSyncMs >= SYNC_INTERVAL_MS) {
       lastSyncMs = millis();
-      if (sendHeartbeatToServer() && !isStreamingLive) {
+      if (sendHeartbeatToServer() && !isStreamingLive && !serverWebcamActive) {
         processPendingSdSyncTasks();
       }
     }
 
-    // Autonomous scanner runs directly on ESP32-CAM even when the web dashboard is closed
-    if (!isStreamingLive && (millis() - lastAutonomousScanMs >= AUTONOMOUS_SCAN_INTERVAL_MS)) {
+    // Autonomous scanner runs when dashboard stream and webcam are both off
+    if (!isStreamingLive && !serverWebcamActive && (millis() - lastAutonomousScanMs >= AUTONOMOUS_SCAN_INTERVAL_MS)) {
       lastAutonomousScanMs = millis();
       runAutonomousServerScan();
     }
 
-    if (!isStreamingLive && (millis() - lastReconcileMs >= RECONCILE_INTERVAL_MS)) {
+    if (!isStreamingLive && !serverWebcamActive && (millis() - lastReconcileMs >= RECONCILE_INTERVAL_MS)) {
       lastReconcileMs = millis();
       if (serverReachable) {
         reconcileFullSdManifest();
       }
     }
   } else {
+    serverFailStreak = SERVER_FAIL_THRESHOLD;
     serverReachable = false;
+    if (millis() - lastWifiReconnectMs >= 15000) {
+      lastWifiReconnectMs = millis();
+      WiFi.reconnect();
+    }
   }
 
   if (millis() - lastLcdClockMs >= LCD_CLOCK_INTERVAL_MS) {
