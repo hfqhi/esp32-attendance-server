@@ -233,7 +233,10 @@ async function populateCameraList() {
 
 function onCameraDeviceChange() {
   selectedCameraId = document.getElementById("cameraDeviceSelect").value;
-  resetBackendScannerCache(selectedCameraId === "esp32" ? "esp32" : "webcam", false);
+  resetBackendScannerCache(
+    selectedCameraId === "esp32" ? "esp32" : "webcam",
+    false,
+  );
   if (
     isScannerActive ||
     kioskStream ||
@@ -316,7 +319,10 @@ async function startKioskStream() {
   const btn = document.getElementById("toggleScanBtn");
 
   scannerSessionId++;
-  resetBackendScannerCache(selectedCameraId === "esp32" ? "esp32" : "webcam", selectedCameraId !== "esp32");
+  resetBackendScannerCache(
+    selectedCameraId === "esp32" ? "esp32" : "webcam",
+    selectedCameraId !== "esp32",
+  );
 
   if (selectedCameraId === "esp32") {
     if (!esp32Status.online || !esp32Status.stream_url) {
@@ -401,7 +407,8 @@ function stopKioskStream() {
     kioskStream = null;
   }
   const espImg = document.getElementById("kioskEspImg");
-  espImg.removeAttribute("src");
+  espImg.src =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
   espImg.classList.add("hidden");
 
   const video = document.getElementById("kioskVideo");
@@ -488,12 +495,17 @@ async function captureCurrentFrameBlob(target) {
       try {
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
-        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas
+          .getContext("2d")
+          .drawImage(img, 0, 0, canvas.width, canvas.height);
         const blob = await new Promise((resolve) =>
-          canvas.toBlob(resolve, "image/jpeg", 0.78),
+          canvas.toBlob(resolve, "image/jpeg", 0.75),
         );
         if (blob) return blob;
       } catch (_) {}
+    }
+    if (target === "kiosk") {
+      return null;
     }
     const res = await fetch(`/api/esp32/proxy_capture?t=${Date.now()}`, {
       cache: "no-store",
@@ -540,11 +552,7 @@ async function captureAndVerifyFrame() {
   try {
     const isEsp = selectedCameraId === "esp32";
     const imageBlob = await captureCurrentFrameBlob("kiosk");
-    if (
-      !imageBlob ||
-      !isScannerActive ||
-      currentSession !== scannerSessionId
-    ) {
+    if (!imageBlob || !isScannerActive || currentSession !== scannerSessionId) {
       return;
     }
 
@@ -579,7 +587,7 @@ async function captureAndVerifyFrame() {
     activeVerifyAbortController = null;
     isVerifyingFrame = false;
     if (isScannerActive && currentSession === scannerSessionId) {
-      scheduleNextVerify(100);
+      scheduleNextVerify(selectedCameraId === "esp32" ? 180 : 100);
     }
   }
 }
@@ -642,7 +650,8 @@ function stopEnrollStream() {
     enrollStream = null;
   }
   const espImg = document.getElementById("enrollEspImg");
-  espImg.removeAttribute("src");
+  espImg.src =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
   espImg.classList.add("hidden");
 
   const video = document.getElementById("enrollVideo");

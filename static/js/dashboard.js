@@ -931,9 +931,22 @@ function updateCalendarSelectedCellHighlight(dateKey) {
   gridBody.querySelectorAll("[data-date]").forEach((cell) => {
     const isSel = cell.dataset.date === dateKey;
     const inMonth = cell.dataset.inMonth === "1";
-    cell.classList.remove("bg-sky-500/15", "ring-1", "ring-inset", "ring-sky-400/60", "bg-slate-950/40", "bg-slate-900/40", "opacity-45");
+    cell.classList.remove(
+      "bg-sky-500/15",
+      "ring-1",
+      "ring-inset",
+      "ring-sky-400/60",
+      "bg-slate-950/40",
+      "bg-slate-900/40",
+      "opacity-45",
+    );
     if (isSel) {
-      cell.classList.add("bg-sky-500/15", "ring-1", "ring-inset", "ring-sky-400/60");
+      cell.classList.add(
+        "bg-sky-500/15",
+        "ring-1",
+        "ring-inset",
+        "ring-sky-400/60",
+      );
     } else if (inMonth) {
       cell.classList.add("bg-slate-950/40");
     } else {
@@ -989,9 +1002,13 @@ function renderAttendanceCalendar(filteredLogs) {
   const stuVal = document.getElementById("filterStudent").value;
   const subVal = document.getElementById("filterSubject").value;
   const scopeVal = document.getElementById("logDateScope").value;
-  const latestLogId = calendarSourceLogs.length > 0 ? calendarSourceLogs[0].id : 0;
+  const latestLogId =
+    calendarSourceLogs.length > 0 ? calendarSourceLogs[0].id : 0;
   const calSig = `${calYear}-${calMonth}|${scopeVal}|${stuVal}|${subVal}|${calendarSourceLogs.length}|${latestLogId}`;
-  if (calSig === lastCalendarRenderSignature && document.getElementById("calendarGridBody").children.length > 0) {
+  if (
+    calSig === lastCalendarRenderSignature &&
+    document.getElementById("calendarGridBody").children.length > 0
+  ) {
     updateCalendarSelectedCellHighlight(selectedCalendarDate);
     return;
   }

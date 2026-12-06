@@ -1,4 +1,6 @@
 #include "esp_camera.h"
+#include "esp_http_server.h"
+#include <lwip/sockets.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
@@ -18,7 +20,7 @@ const char* WIFI_SSID     = "Fence";
 const char* WIFI_PASSWORD = "fishie123";
 
 // Replace 192.168.1.5 with your laptop's IPv4 address from `ipconfig`
-const char* SERVER_BASE   = "http://10.59.235.236:5000";
+const char* SERVER_BASE   = "http://10.119.56.236:5000";
 
 // Philippine Standard Time (UTC+8)
 const char* NTP_SERVER    = "pool.ntp.org";
@@ -61,8 +63,8 @@ const int   DAYLIGHT_OFF  = 0;
 #define PCF_BL 0x08
 
 WebServer camHttpServer(80);
-WiFiServer streamServer(81);
-WiFiClient streamClient;
+httpd_handle_t streamHttpd = nullptr;
+volatile bool isStreamingLive = false;
 Preferences rtcPrefs;
 
 uint8_t lcdI2CAddr = 0;
@@ -86,12 +88,10 @@ unsigned long lastOfflineCheckMs = 0;
 unsigned long lastOfflineSaveMs = 0;
 unsigned long lastOfflineFlushAttemptMs = 0;
 unsigned long lastNvsTimeSaveMs = 0;
-unsigned long lastStreamFrameOkMs = 0;
-unsigned long lastStreamPushMs = 0;
 unsigned long lastWifiReconnectMs = 0;
 bool ntpInitialized = false;
 
-const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 180;
+const unsigned long TELEMETRY_INTERVAL_ONLINE_MS = 500;
 const unsigned long TELEMETRY_INTERVAL_OFFLINE_MS = 1500;
 const unsigned long SYNC_INTERVAL_MS = 2500;
 const unsigned long RECONCILE_INTERVAL_MS = 60000;
@@ -724,14 +724,14 @@ bool initCamera() {
   bool hasPsram = psramFound();
   if (hasPsram) {
     config.frame_size   = FRAMESIZE_CIF;
-    config.jpeg_quality = 14;
+    config.jpeg_quality = 12;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.fb_count     = 2;
     config.grab_mode    = CAMERA_GRAB_LATEST;
   } else {
     Serial.println("[CAM] PSRAM not detected — using DRAM CIF buffer.");
     config.frame_size   = FRAMESIZE_CIF;
-    config.jpeg_quality = 14;
+    config.jpeg_quality = 12;
     config.fb_location  = CAMERA_FB_IN_DRAM;
     config.fb_count     = 1;
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
@@ -740,7 +740,7 @@ bool initCamera() {
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK && !hasPsram) {
     config.frame_size   = FRAMESIZE_QVGA;
-    config.jpeg_quality = 14;
+    config.jpeg_quality = 12;
     err = esp_camera_init(&config);
   }
 
@@ -1304,45 +1304,69 @@ void handleSingleCapture() {
   esp_camera_fb_return(fb);
 }
 
-void serviceMjpegStream() {
-  if (!streamClient || !streamClient.connected()) {
-    if (streamClient) {
-      streamClient.stop();
-    }
-    streamClient = streamServer.available();
-    if (streamClient) {
-      streamClient.setNoDelay(true);
-      streamClient.setTimeout(150);
-      while (streamClient.available()) {
-        streamClient.read();
-      }
-      streamClient.println("HTTP/1.1 200 OK");
-      streamClient.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
-      streamClient.println("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
-      streamClient.println("Connection: close");
-      streamClient.println("Access-Control-Allow-Origin: *");
-      streamClient.println();
-      lastStreamFrameOkMs = millis();
-      lastStreamPushMs = 0;
-    }
+#define STREAM_PART_BOUNDARY "123456789000000000000987654321"
+static const char* STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" STREAM_PART_BOUNDARY;
+static const char* STREAM_PART_FULL_FMT = "\r\n--" STREAM_PART_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+static esp_err_t streamHandler(httpd_req_t* req) {
+  camera_fb_t* fb = nullptr;
+  esp_err_t res = ESP_OK;
+  char partBuf[128];
+
+  int sockfd = httpd_req_to_sockfd(req);
+  if (sockfd >= 0) {
+    int nodelay = 1;
+    setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
   }
 
-  if (streamClient && streamClient.connected()) {
-    unsigned long now = millis();
-    if ((now - lastStreamPushMs) < 35) return;
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (fb) {
-      streamClient.printf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", fb->len);
-      size_t written = streamClient.write(fb->buf, fb->len);
-      streamClient.print("\r\n");
-      esp_camera_fb_return(fb);
-      lastStreamPushMs = now;
-      if (written != fb->len || (now - lastStreamFrameOkMs) > 2500) {
-        streamClient.stop();
-      } else {
-        lastStreamFrameOkMs = now;
+  res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
+  if (res != ESP_OK) return res;
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+
+  isStreamingLive = true;
+  while (true) {
+    fb = esp_camera_fb_get();
+    if (!fb) {
+      res = ESP_FAIL;
+    } else {
+      size_t hlen = snprintf(partBuf, sizeof(partBuf), STREAM_PART_FULL_FMT, (unsigned int)fb->len);
+      res = httpd_resp_send_chunk(req, partBuf, hlen);
+      if (res == ESP_OK) {
+        res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
       }
+      esp_camera_fb_return(fb);
+      fb = nullptr;
     }
+    if (res != ESP_OK) {
+      break;
+    }
+    taskYIELD();
+  }
+  isStreamingLive = false;
+  return res;
+}
+
+void startCameraStreamServer() {
+  if (streamHttpd != nullptr) return;
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 81;
+  config.ctrl_port = 32769;
+  config.max_uri_handlers = 4;
+  config.max_open_sockets = 4;
+  config.lru_purge_enable = true;
+  config.task_priority = tskIDLE_PRIORITY + 5;
+  config.stack_size = 6144;
+
+  httpd_uri_t streamUri = {
+    .uri      = "/stream",
+    .method   = HTTP_GET,
+    .handler  = streamHandler,
+    .user_ctx = nullptr
+  };
+
+  if (httpd_start(&streamHttpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(streamHttpd, &streamUri);
   }
 }
 
@@ -1351,7 +1375,7 @@ void ensureNetworkServersStarted() {
   WiFi.setSleep(false);
   camHttpServer.on("/capture", HTTP_GET, handleSingleCapture);
   camHttpServer.begin();
-  streamServer.begin();
+  startCameraStreamServer();
   httpServersStarted = true;
   if (!ntpInitialized) {
     configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER);
@@ -1430,16 +1454,11 @@ void setup() {
 void loop() {
   serviceBuzzer();
 
-  bool isStreamingLive = false;
-
   if (WiFi.status() == WL_CONNECTED) {
     ensureNetworkServersStarted();
 
     camHttpServer.handleClient();
-    serviceMjpegStream();
     yield();
-
-    isStreamingLive = (streamClient && streamClient.connected());
 
     if (isStreamingLive) {
       unsigned long telemInterval = serverReachable ? TELEMETRY_INTERVAL_ONLINE_MS : TELEMETRY_INTERVAL_OFFLINE_MS;
@@ -1449,7 +1468,8 @@ void loop() {
       }
     }
 
-    if (millis() - lastSyncMs >= SYNC_INTERVAL_MS) {
+    unsigned long syncInterval = isStreamingLive ? 10000 : SYNC_INTERVAL_MS;
+    if (millis() - lastSyncMs >= syncInterval) {
       lastSyncMs = millis();
       if (sendHeartbeatToServer() && !isStreamingLive && !serverWebcamActive) {
         processPendingSdSyncTasks();
