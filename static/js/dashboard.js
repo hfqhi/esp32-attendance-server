@@ -327,19 +327,25 @@ function renderRecentScans() {
     `<p class="text-slate-500 text-xs py-8 text-center">${targetDate ? `No scans recorded on ${formatHumanDate(targetDate)}.` : "No scans recorded yet."}</p>`;
 }
 
-function updateActiveClassHeader(label) {
+function updateActiveClassHeader(label, activeStatus = "") {
   const badge = document.getElementById("activeClassBadge");
   const dot = document.getElementById("activeClassDot");
   const text = document.getElementById("activeClassText");
   if (!badge || !dot || !text) return;
 
-  const isOffHours = label.startsWith("No Active Class");
+  const isOffHours =
+    label.startsWith("No Active Class") || label.startsWith("Server Offline");
+  const isLate = !isOffHours && activeStatus === "LATE";
   text.textContent = label;
 
   if (isOffHours) {
     badge.className =
       "inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900/95 text-slate-300 border border-slate-800 whitespace-nowrap";
     dot.className = "w-2 h-2 rounded-full bg-slate-500 shrink-0";
+  } else if (isLate) {
+    badge.className =
+      "inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-950/50 text-amber-300 border border-amber-700/60 whitespace-nowrap";
+    dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0";
   } else {
     badge.className =
       "inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-950/50 text-emerald-300 border border-emerald-700/60 whitespace-nowrap";
@@ -452,7 +458,7 @@ async function loadDashboardData() {
     return dDiff !== 0 ? dDiff : a.start_time.localeCompare(b.start_time);
   });
 
-  updateActiveClassHeader(data.active_subject);
+  updateActiveClassHeader(data.active_subject, data.active_status);
 
   if (typeof updateEsp32CameraStatus === "function") {
     updateEsp32CameraStatus(data.esp32);

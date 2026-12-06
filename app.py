@@ -490,7 +490,7 @@ def dashboard_data():
         logs.append(log_dict)
     conn.close()
 
-    active_code, active_subject, _ = get_active_schedule()
+    active_code, active_subject, active_status = get_active_schedule()
     active_label = f"{active_code} • {active_subject}" if active_subject else "No Active Class"
 
     return jsonify({
@@ -498,6 +498,7 @@ def dashboard_data():
         "schedules": schedules,
         "logs": logs,
         "active_subject": active_label,
+        "active_status": active_status or "",
         "esp32": get_esp32_status(),
     })
 

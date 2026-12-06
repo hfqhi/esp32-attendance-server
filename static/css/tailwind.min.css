@@ -303,6 +303,9 @@ a {
 .border-amber-500\/40 {
   border-color: rgba(245, 158, 11, 0.4);
 }
+.border-amber-700\/60 {
+  border-color: rgba(180, 83, 9, 0.6);
+}
 .border-amber-500\/70 {
   border-color: rgba(245, 158, 11, 0.7);
 }
